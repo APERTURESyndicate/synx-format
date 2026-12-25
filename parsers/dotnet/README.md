@@ -2,7 +2,7 @@
 
 # SYNX for .NET
 
-C# parser and JSON emitter aligned with [`synx-core`](../../crates/synx-core/): same tree rules as `parser::parse`, deterministic JSON as `to_json` (sorted object keys, matching escapes and float formatting via `Utf8JsonWriter`).
+C# parser and JSON emitter aligned with [`synx-core`](https://github.com/APERTURESyndicate/synx-format/tree/main/crates/synx-core/): same tree rules as `parser::parse`, deterministic JSON as `to_json` (sorted object keys, matching escapes and float formatting via `Utf8JsonWriter`).
 
 ## Quick start (new project)
 
@@ -51,9 +51,11 @@ Console.WriteLine(SynxFormat.ToJson(resolved));
 dotnet add reference /absolute/path/to/synx-format/parsers/dotnet/src/Synx.Core/Synx.Core.csproj
 ```
 
-or build a local package from repo root: `.\publish-csharp.bat` (without `NUGET_API_KEY` it only packs), then:
+or build a local package from the repository root and add it from there:
 
 ```bash
+dotnet pack parsers/dotnet/src/Synx.Core -c Release -o artifacts/nuget
+# in your project
 dotnet add package APERTURESyndicate.Synx --source /absolute/path/to/synx-format/artifacts/nuget
 ```
 
@@ -68,7 +70,7 @@ dotnet add package APERTURESyndicate.Synx --source /absolute/path/to/synx-format
 | `Synx.sln` | Solution |
 | `src/Synx.Core/` | Library: `SynxFormat.Parse`, `SynxFormat.ParseTool`, `SynxFormat.ToJson`, `SynxValue` |
 | `tests/Synx.Core.Tests/` | xUnit — runs repo root `tests/conformance/cases/*.synx` + `.expected.json` (same as Rust `synx-core` conformance test) |
-| `tools/Synx.FuzzReplay/` | Console tool: replay **arbitrary files** through `Parse` + `ToJson` (strict UTF-8 only — matches Rust `fuzz_parse` filter). Use alongside [`crates/synx-core/fuzz/`](../../crates/synx-core/fuzz/) artifacts. |
+| `tools/Synx.FuzzReplay/` | Console tool: replay **arbitrary files** through `Parse` + `ToJson` (strict UTF-8 only — matches Rust `fuzz_parse` filter). Use alongside [`crates/synx-core/fuzz/`](https://github.com/APERTURESyndicate/synx-format/tree/main/crates/synx-core/fuzz/) artifacts. |
 
 ## Commands
 
@@ -99,9 +101,9 @@ dotnet run -c Release --project tools/Synx.FuzzReplay -- --bench tests/conforman
 `SynxValue` provides accessor methods mirroring Rust's `Value::as_*()`:
 
 ```csharp
-var data = SynxFormat.Parse("name Alice\nage 30\nactive true");
+var data = SynxFormat.Parse("name Alice\nage 30\nactive true\nserver\n  port 8080");
 
-// Indexer access (returns SynxValue.Null if missing)
+// The root is a Dictionary<string, SynxValue>: a missing key throws (use TryGetValue)
 SynxValue name = data["name"];
 
 // Type-safe unwrapping (returns null if wrong type)
@@ -109,9 +111,9 @@ string? s  = data["name"].AsString();   // "Alice"
 long?   n  = data["age"].AsInt();       // 30
 double? f  = data["age"].AsFloat();     // 30.0
 bool?   b  = data["active"].AsBool();   // true
-bool isNul = data["missing"].IsNull();  // true
+bool isNul = data["server"]["missing"].IsNull();  // true: SynxValue's own indexer returns Null
 
-// Nested access via indexers
+// Nested access via SynxValue indexers
 var port = data["server"]["port"].AsInt();
 
 // ToString() for display
@@ -130,8 +132,10 @@ dotnet add package APERTURESyndicate.Synx
 **Prerelease / local build:** add a project reference into your solution, or pack a feed:
 
 ```bash
-# from repo root — produces artifacts/nuget/APERTURESyndicate.Synx.*.nupkg (push optional)
-.\publish-csharp.bat
+# from the repository root: produces artifacts/nuget/APERTURESyndicate.Synx.*.nupkg
+dotnet pack parsers/dotnet/src/Synx.Core -c Release -o artifacts/nuget
+
+# in your project
 
 dotnet add package APERTURESyndicate.Synx --source /absolute/path/to/synx-format/artifacts/nuget
 ```
@@ -141,6 +145,11 @@ dotnet add package APERTURESyndicate.Synx --source /absolute/path/to/synx-format
 1. Bump **`Version`** in `src/Synx.Core/Synx.Core.csproj`.
 2. Create an [API key](https://www.nuget.org/account/apikeys) whose **glob** includes `APERTURESyndicate.Synx` or `*`.
 3. **PowerShell:** `$env:NUGET_API_KEY = '…token only…'` — **do not** wrap the key in `<` `>`.
-4. Repo root: **`.\publish-csharp.bat`** (clears old `*.nupkg` in `artifacts/nuget`, pushes only **`APERTURESyndicate.Synx.*.nupkg`**).
+4. From the repository root, with an empty `artifacts/nuget`:
+
+```powershell
+dotnet pack parsers/dotnet/src/Synx.Core -c Release -o artifacts/nuget
+dotnet nuget push artifacts/nuget/APERTURESyndicate.Synx.*.nupkg --source https://api.nuget.org/v3/index.json --api-key $env:NUGET_API_KEY
+```
 
 **Tests:** library targets **.NET 8**; test project and **`Synx.FuzzReplay`** may target **.NET 10** on machines where only a newer runtime is installed — adjust `<TargetFramework>` in the respective `.csproj` files if `dotnet run` fails with a framework error.

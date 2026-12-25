@@ -14,6 +14,168 @@ All notable changes to this repository are documented in this file.
 > for `3.7.0` was free, so npm and every other registry — plus the
 > git tag — now publish on the same version number.
 
+## [3.8.2] — 2026-12-25
+
+A hardening release. The language is unchanged: the 190 documents of the
+compatibility corpus (production configs of the APERTURESyndicate platform,
+balance files of Rebellion, examples, conformance cases) read as before, in
+synx-core and in TypeScript. What changes for a caller is listed under
+**Compatibility**.
+
+### Security
+
+- **A value under `:secret` could still be read.**
+  - An error quoted it: a number that broke `[min]` / `[max]`, a piece of a
+    `:calc` expression, the path of `:include` and `:watch`, the target of
+    `:spam` — for a key of a group under `:secret`, and for any key of a
+    document included under it. `[SECRET]` stands there now.
+  - Constraints written after the marker (`pass:secret[required] x`) made it a
+    marker nothing knew, and the value was printed.
+  - On a dash line: `- token:secret x`, `- 'token':secret 'x'`, and
+    `- db:secret` with deeper lines, with a type hint or without.
+  - A key line under a list-making marker (`keys:secret:geo` / `  US x`) goes
+    to the parent object, as before, and is now hidden there.
+  - A marker module or custom marker is given the mask of a secret, not its
+    text.
+- **`decompile` could write lines of the file author's choosing.** A `.synxb`
+  with a line break in an `!include` path, an alias, a marker or another text
+  of a declaration came back as a document with lines of its own; one flagged
+  static could come back active. Such a file is refused.
+- **`.synx.lock`.** `:once` neither reads nor writes a lock that is a link or
+  has a second hard link; the values of that resolve stay in memory.
+- **`!use`** no longer follows a link out of the base directory unless the host
+  sets a packages path. The alias holds
+  `INCLUDE_ERR: SECURITY: package path escapes base directory` instead.
+- **WASM marker modules** (synx-core) have a memory limit, and one budget of
+  time and size per document; a module that is refused registers nothing.
+
+### Limits
+
+- The 64 MiB a `resolve` may add to a document now counts the text `:env`
+  copies, and the items `:split` makes of a text copied by `:env`, `:ref`,
+  `:alias`, `:spam` or `:inherit`. 100 KB of such lines used to take 1 GB.
+  A text that stands in the document itself is not counted.
+- `decompile` of a small file with keys close to 1 MiB no longer takes seconds.
+- `:calc` among thousands of keys that are not words (`a-1`) no longer takes
+  quadratic time in synx-core.
+- `!use` reads at most 4096 lines, and its manifests and modules count against
+  the read budget.
+
+### Writers: `stringify`, `decompile`, SYNXL
+
+- `compile` keeps the `!include` lines and the key order of an active document
+  that has no markers of its own.
+- `decompile` keeps an empty list below the root, outside a list.
+- A list item that holds both kinds of quotes, or stands in quotes of its own,
+  keeps them.
+- TypeScript: a value beginning with `#` or `//` is no longer put on the dash
+  line, and `constructor`, `prototype` and `__proto__` are written with a `_`
+  after them, as in synx-core.
+- **SYNXL writers refuse what would not read back**: an empty object in a list,
+  and a list item that ends with an empty group when another item follows. A
+  value its column type would turn into null goes to a block field.
+- SYNXL: a list item may hold a bare `CR`. synx-core writes 100 000 records two
+  to three times faster, and its floats end in the same digit as in
+  JSON.
+- `format` leaves a document as it is where moving a line would unhide a value.
+- **TypeScript: `writeSynxl` no longer damages the fields beside a value that
+  holds both quote characters.** A value such as `'x "q"` was written bare;
+  next to a field holding `1'` the reader took everything between the two
+  quotes for one part, so both values changed and a field was lost. Such a
+  value is now promoted to a block field, as §14.3 requires and synx-core
+  already did. A single-field record whose value cannot stand alone on its
+  line (`'"'`) is refused instead of written as something else.
+- TypeScript and synx-core: a value with both quote characters and a bare
+  `CR` or a no-break space at its edge keeps it. It went into a `|+` block,
+  which cannot hold either, and lost it without a word.
+- synx-core (and the Python binding): a value with a bare `CR` is quoted, as
+  in the TypeScript package, instead of promoted. A document whose only field
+  held one parsed but could not be written back (`Unwritable`).
+- Spec: §14.3 says when a value with both quote characters may stay inline
+  (conformance cases 187 and 188); the text on `:split`, `:join`,
+  `:once:timestamp` and the bare dash says what the implementations do.
+
+### TypeScript
+
+- `Synx.parseStatic(text)` parses text that must never become active: nothing
+  is resolved, no environment or file is read.
+- The package types resolve for ES module consumers, and without
+  `@types/node`. Source maps are no longer published.
+- A JSON file read by `:watch` gives the same numbers on every Node from 14.
+- A watcher that fails, or a missing SYNXL file, no longer ends the process.
+- `decompile` of many small lists needs far less memory.
+
+### Tools and bindings
+
+- **CLI.** Errors name the file, line and column; `synx format --check`;
+  `compile` refuses a document cut by the parser limits; terminal escapes in
+  documents are not printed; a closed pipe is not a crash. `pack` and
+  `install` do not follow planted links.
+- **MCP server.** `:secret` groups, lists and blocks are masked as synx-core
+  masks them, and no patch can reveal a masked value or confirm a guess at it.
+- **Language server.** Correct outline ranges, masked secrets, at most 1000
+  diagnostics, none left over from a closed document.
+- **VS Code.** Preview, Convert and Freeze follow the engine, keep `:secret`
+  hidden and read no environment variables; highlighting for `|+`, `!use`,
+  marker arguments, `:replace`, `:sort` and `:sum`.
+- **tree-sitter.** `|` and `|+` blocks, `###` comments, ignored lines.
+- **Python.** `load_active` takes `env`. **WASM.** `*_object` functions return
+  plain objects instead of `Map`; new `stringify_strict`. **Node.**
+  `parseTool` honours `basePath`; `env` or `basePath` of a wrong type is an
+  error.
+- Packages carry their licence and a readme whose commands and links work.
+- Releases are published only from a tag, after every suite has passed.
+
+### Native ports
+
+- **All six.** A field inherited from a `:secret` group stays secret. `:once`
+  leaves a lock alone that is a link or has a second name, and `!use` does not
+  follow a link out of the base directory. Copies made by markers, and the
+  paths of declarations, have the limits of synx-core. A `.synxb` whose root is
+  not an object is refused. Keys that would not read back are written with `_`.
+- **Go, Java, .NET.** `[pattern]` takes the dialect and the size limit of
+  synx-core and runs in linear time; it used to be the regular expressions of
+  the platform. Dart, C++ and Swift: repeats of an empty group agree with it.
+- **All six.** `:secret` hides everything it hides in synx-core. The text
+  `:env` copies, and `:split` of a text that was inherited or copied by `:env`,
+  `:ref`, `:alias` or `:spam`, count against the budget.
+- **Java, .NET, C++, Swift.** `compile` and `decompile` keep the `!include`
+  lines and the key order of an active document. There and in Dart `decompile`
+  refuses an include line that would not read back.
+- **Go, Java, .NET.** `:calc` among thousands of keys that are not words no
+  longer takes quadratic time. **Java, .NET.** `:once` no longer rewrites the
+  lock for every key.
+
+### Compatibility
+
+- A package reached through a link that leaves the base directory is an error;
+  set the packages path to allow it.
+- `LIMIT_ERR: resolution budget exceeded` can now come from `:env` and `:split`.
+- A SYNXL writer throws where it used to write data that read back differently.
+- WASM: code that called `.get()` on the result of a `*_object` function reads
+  properties instead.
+- Errors about values under `:secret` say `[SECRET]` where the value stood.
+
+### Known limitations
+
+- `stringify` still has no form for an empty object that ends a list item
+  followed by another, an empty object or list directly in a list, a list item
+  with ` #` or ` //` in it, or some multi-line texts (see 3.8.1).
+- An empty list inside a list item of an active document comes back from
+  `compile` and `decompile` as an empty group.
+- `[pattern]` in C++ and Swift does not know `\p{scx=…}` and skips such a
+  pattern; Dart, C++ and Swift may read `(?-u:…)` around letters that are not
+  ASCII differently from synx-core.
+- The Dart package does not compile for the web, and did not before.
+- `:calc` among thousands of keys like `a-1` is still quadratic in C++; Dart
+  and Swift were not measured. .NET takes seconds to `decompile` a small file
+  whose keys are close to 1 MiB long.
+- `decompile` in Go, Java, Dart, C++ and Swift writes values without their
+  markers, so `a:secret x` comes back as `a x`. In Go and Dart the
+  `!include` lines and the key order are lost as well.
+- Java starts `fsutil` on Windows to count the names of a lock file, once per
+  document that uses `:once`.
+
 ## [3.8.1] — 2026-11-13
 
 A hardening release that is also faster. Every implementation was attacked

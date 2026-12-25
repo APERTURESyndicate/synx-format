@@ -1,8 +1,11 @@
 package com.aperturesyndicate.synx;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * SYNX text writer that parses back to the same data: the SYNXL §14.1 block writer of
@@ -18,12 +21,17 @@ public final class SynxStringify {
     public static final int MAX_DEPTH = 128;
 
     public static String stringify(SynxValue v) {
+        return stringify(v, false);
+    }
+
+    /** {@link #stringify(SynxValue)}, with the keys sorted or as the object holds them. */
+    static String stringify(SynxValue v, boolean inOrder) {
         StringBuilder sb = new StringBuilder(2048);
-        serialize(sb, v, 0);
+        serialize(sb, v, 0, inOrder);
         return sb.toString();
     }
 
-    private static void serialize(StringBuilder out, SynxValue v, int depth) {
+    private static void serialize(StringBuilder out, SynxValue v, int depth, boolean inOrder) {
         if (depth > MAX_DEPTH) {
             out.append("[synx:max-depth]\n");
             return;
@@ -32,12 +40,17 @@ public final class SynxStringify {
             out.append(formatPrimitive(v));
             return;
         }
-        for (var e : sortedEntries(o.map())) writeEntry(out, e.getKey(), e.getValue(), depth * 2, depth);
+        Map<String, String> names = renamedKeys(o.map());
+        for (var e : entries(o.map(), inOrder)) writeEntry(out, name(names, e.getKey()), e.getValue(), depth * 2, depth, inOrder);
     }
 
     /** The object's entries in key order (code point order). */
     static List<Map.Entry<String, SynxValue>> sortedEntries(SynxObject o) {
         return o.sortedEntries();
+    }
+
+    private static List<Map.Entry<String, SynxValue>> entries(SynxObject o, boolean inOrder) {
+        return inOrder ? o.entriesList() : sortedEntries(o);
     }
 
     /** One value as Rust's {@code format_primitive} renders it. */
@@ -71,12 +84,13 @@ public final class SynxStringify {
         out.append(SPACES, 0, n);
     }
 
-    private static void writeEntry(StringBuilder out, String key, SynxValue v, int ind, int depth) {
+    private static void writeEntry(StringBuilder out, String key, SynxValue v, int ind, int depth, boolean inOrder) {
         if (depth > SynxParser.MAX_NESTING_DEPTH) return;
         if (v instanceof SynxValue.Obj o) {
             indent(out, ind);
             out.append(key).append('\n');
-            for (var e : sortedEntries(o.map())) writeEntry(out, e.getKey(), e.getValue(), ind + 2, depth + 1);
+            Map<String, String> names = renamedKeys(o.map());
+            for (var e : entries(o.map(), inOrder)) writeEntry(out, name(names, e.getKey()), e.getValue(), ind + 2, depth + 1, inOrder);
             return;
         }
         if (v instanceof SynxValue.Arr a) {
@@ -85,7 +99,7 @@ public final class SynxStringify {
             // A bare key reads back as an empty object; `:join` yields an empty list.
             if (a.values().isEmpty()) out.append(":join");
             out.append('\n');
-            for (SynxValue item : a.values()) writeItem(out, item, ind + 2, depth + 1);
+            for (SynxValue item : a.values()) writeItem(out, item, ind + 2, depth + 1, inOrder);
             return;
         }
         if (v instanceof SynxValue.Int i) {
@@ -108,18 +122,20 @@ public final class SynxStringify {
         writeMultiline(out, key, v instanceof SynxValue.Str s ? s.value() : "", ind);
     }
 
-    private static void writeItem(StringBuilder out, SynxValue item, int ind, int depth) {
+    private static void writeItem(StringBuilder out, SynxValue item, int ind, int depth, boolean inOrder) {
         if (depth > SynxParser.MAX_NESTING_DEPTH) return;
         if (!(item instanceof SynxValue.Obj o)) {
             indent(out, ind);
             out.append("- ");
             String text = scalar(item);
             if (text != null) out.append(text);
-            else if (item instanceof SynxValue.Str s) out.append(s.value());
+            // safety: a list item is one line and has no block form. Written as it was, the
+            // rest of the text became lines of its own.
+            else if (item instanceof SynxValue.Str s) out.append(s.value().replace('\n', ' ').replace('\r', ' '));
             out.append('\n');
             return;
         }
-        List<Map.Entry<String, SynxValue>> entries = sortedEntries(o.map());
+        List<Map.Entry<String, SynxValue>> entries = entries(o.map(), inOrder);
         // An empty object in a list is a bare dash.
         if (entries.isEmpty()) {
             indent(out, ind);
@@ -137,13 +153,14 @@ public final class SynxStringify {
         boolean repeatHead = head < 0 || entries.size() == 1;
         if (head < 0) head = 0;
         indent(out, ind);
-        out.append("- ").append(entries.get(head).getKey());
+        Map<String, String> names = renamedKeys(o.map());
+        out.append("- ").append(name(names, entries.get(head).getKey()));
         String headText = scalar(entries.get(head).getValue());
         if (headText != null && !headText.isEmpty()) out.append(' ').append(headText);
         out.append('\n');
         for (int i = 0; i < entries.size(); i++) {
             if (i == head && !repeatHead) continue;
-            writeEntry(out, entries.get(i).getKey(), entries.get(i).getValue(), ind + 2, depth + 1);
+            writeEntry(out, name(names, entries.get(i).getKey()), entries.get(i).getValue(), ind + 2, depth + 1, inOrder);
         }
     }
 
@@ -152,9 +169,83 @@ public final class SynxStringify {
         if (v instanceof SynxValue.Obj o) return o.map().isEmpty();
         if (v instanceof SynxValue.Arr) return false;
         if (v instanceof SynxValue.Str s) {
-            return s.value().indexOf('\n') < 0 && !s.value().isEmpty() && scalar(v) != null;
+            // safety: on the `- ` line the key and its value are one text, so a value that
+            // begins with `#` or `//` is a comment there.
+            return s.value().indexOf('\n') < 0 && !s.value().isEmpty() && !s.value().startsWith("#")
+                && !s.value().startsWith("//") && scalar(v) != null;
         }
         return true;
+    }
+
+    // ─── key names ──────────────────────────────────────────────────────────
+
+    /** Does {@code key}, written at the start of a line, read back as that key and nothing else? */
+    private static boolean keyReadsBack(String key) {
+        if (key.isEmpty() || "-#/[:(".indexOf(key.charAt(0)) >= 0 || SynxParser.isReservedJsKey(key)) return false;
+        switch (key) {
+            case "!active": case "!lock": case "!tool": case "!schema": case "!llm": case "!include": case "!use":
+                return false;
+            default:
+        }
+        return SynxParser.trim(key).equals(key) && key.chars().noneMatch(SynxStringify::endsKey);
+    }
+
+    private static boolean endsKey(int c) {
+        return Character.isISOControl(c) || c == ' ' || c == '[' || c == ':' || c == '(';
+    }
+
+    /**
+     * {@code key} with every character that would end it or start something else written as
+     * {@code _}.
+     *
+     * <p>safety: SYNX has no quoting for keys. {@code port:env} gave the next reader a marker,
+     * {@code !active} on a line of its own switched the document to active mode and a line break
+     * began new lines.
+     */
+    private static String writableKey(String key) {
+        StringBuilder sb = new StringBuilder(key.length() + 1);
+        for (int i = 0; i < key.length(); ) {
+            int c = key.codePointAt(i);
+            int w = Character.charCount(c);
+            boolean edge = i == 0 || i + w == key.length();
+            boolean breaks = endsKey(c) || (edge && c <= 0xFFFF && SynxParser.isWs((char) c))
+                || (i == 0 && "-#/!".indexOf(c) >= 0);
+            sb.appendCodePoint(breaks ? '_' : c);
+            i += w;
+        }
+        if (sb.length() == 0) sb.append('_');
+        // safety: the reader drops these keys and what hangs under them.
+        if (SynxParser.isReservedJsKey(sb.toString())) sb.append('_');
+        return sb.toString();
+    }
+
+    /** The names of the keys of one object that are not written as they are; no two share one. */
+    private static Map<String, String> renamedKeys(SynxObject o) {
+        Map<String, String> renamed = null;
+        Set<String> taken = null;
+        Map<String, Integer> next = null;
+        for (var e : o) {
+            if (keyReadsBack(e.getKey())) continue;
+            if (renamed == null) {
+                renamed = new HashMap<>();
+                taken = new HashSet<>();
+                next = new HashMap<>();
+            }
+            String base = writableKey(e.getKey());
+            String name = base;
+            while (o.contains(name) || taken.contains(name)) {
+                int n = next.getOrDefault(base, 2);
+                name = base + "_" + n;
+                next.put(base, n + 1);
+            }
+            taken.add(name);
+            renamed.put(e.getKey(), name);
+        }
+        return renamed == null ? Map.of() : renamed;
+    }
+
+    private static String name(Map<String, String> renamed, String key) {
+        return renamed.getOrDefault(key, key);
     }
 
     private static void writeMultiline(StringBuilder out, String key, String body, int ind) {

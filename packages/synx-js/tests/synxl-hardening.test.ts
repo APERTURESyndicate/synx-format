@@ -10,7 +10,8 @@
  * Section references are to `docs/spec/SYNXL-1-NORMATIVE.md`.
  */
 
-import { parseSynxl, writeSynxl, synxlToJSON, synxlToNDJSON, streamSynxl, streamSynxlAsync } from '../src/synxl';
+import { parseSynxl, writeSynxl, synxlToJSON, synxlToNDJSON, streamSynxl, streamSynxlAsync, SynxlError } from '../src/synxl';
+import Synx from '../src/index';
 import { parseData } from '../src/parser';
 import { toCanonicalJSONString } from '../src/json';
 
@@ -95,6 +96,37 @@ describe('SYNXL hardening — the writer preserves what it wrote (§14.1, §14.3
 
   test('a value holding both quote characters still round-trips', () => {
     expect(roundTrips(`${P}\n!fields a\n"a'b\n`)).toBe(true);
+  });
+
+  test('a value holding both quote characters leaves the fields beside it alone', () => {
+    // Written bare, the opening quote found its pair in a later field and
+    // swallowed everything between them.
+    const shapes: Record<string, string | number>[] = [
+      { a: `'x "q"`, b: `1'` },
+      { a: `"x 'q'`, b: `1"`, c: '2' },
+      { a: `'x "q"`, b: 'z', c: `'` },
+      { id: 1, a: `'"'`, b: `"'"` },
+    ];
+    for (const shape of shapes) {
+      const text = writeSynxl([shape]);
+      expect([text, parseSynxl(text).records.map(r => r.values)]).toEqual([text, [shape]]);
+    }
+  });
+
+  test('a lone field that reads back as something else is refused, not written', () => {
+    // `'"'` alone on its line is a quoted `"`, and a single field cannot be a block.
+    expect(() => writeSynxl([{ a: `'"'` }])).toThrow(/arity 0/);
+    expect(() => writeSynxl([{ a: `#'"` }])).toThrow(/arity 0/);
+  });
+
+  test('both quote characters and an edge a block would lose stay on the line', () => {
+    expect(roundTrips(`${P}\n!fields a ; b\n'x' "y"\u00A0 ; 2\n`)).toBe(true);
+    expect(roundTrips(`${P}\n!fields a ; b\n1 ; \u00A0'x' "y"\n`)).toBe(true);
+    expect(roundTrips(`${P}\n!fields a ; b\n'x\r"y" ; 2\n`)).toBe(true);
+    expect(roundTrips(`${P}\n!fields a\n'x' "y"\u00A0\n`)).toBe(true);
+    expect(roundTrips(`${P}\n!fields a ; b\n1 ; 'x' "y"\r ;\n`)).toBe(true);
+    // The first column could move into a block, but then the second would open the line and indent it.
+    expect(roundTrips(`${P}\n!fields a ; b\n'x' "y" ; \u00A0'x' "y"\n`)).toBe(true);
   });
 });
 
@@ -206,5 +238,133 @@ describe('SYNXL hardening — readers agree with each other (§1.4, §15.1)', ()
     const streamed = [...streamSynxl(doc)].map(r => r.values);
     const whole = parseSynxl(doc).records.map(r => r.values);
     expect(JSON.stringify(streamed)).toBe(JSON.stringify(whole));
+  });
+});
+
+// spec: writeSynxl refuses what synx-core refuses. Written anyway, each of
+// these was read back as other records.
+describe('writeSynxl writes only what reads back', () => {
+  const json = (text: string): unknown => JSON.parse(synxlToJSON(text));
+
+  test('a field name that would change the field list is refused', () => {
+    for (const name of ['a;b', 'a b', 'a\nb', '', 'a[block]', 'a:b', 'a(int)', 'x'.repeat(5000)]) {
+      expect(() => writeSynxl([{ [name]: 1 }])).toThrow(SynxlError);
+    }
+  });
+
+  test('a declaration that is not the field is refused', () => {
+    const fields = { fields: [{ name: 'a', block: false, decl: 'a\n!fields evil' }], arity: 1, line: 1 };
+    const doc = { records: [{ values: { a: 1 }, fields, index: 0, line: 2 }], fieldLists: [fields], diagnostics: [] };
+    expect(() => writeSynxl(doc as never)).toThrow(/does not read back/);
+  });
+
+  test('a block value with no SYNXL form is refused', () => {
+    for (const b of [{ 'a b': 1 }, [[1]], ['x\ny'], { constructor: 1 }, { '!x': 1 }]) {
+      expect(() => writeSynxl([{ id: 1, b: b as never }])).toThrow(/§14\.3/);
+    }
+    for (const name of ['constructor', '!x']) {
+      expect(() => writeSynxl([{ id: 1, [name]: { a: 1 } }])).toThrow(/a block can open with/);
+    }
+  });
+
+  test('a member every object has is not a value of the record', () => {
+    const text = writeSynxl([{ id: 1, toString: 'x' } as never, { id: 2 }]);
+    expect(json(text)).toEqual([{ id: 1, toString: 'x' }, { id: 2, toString: null }]);
+  });
+
+  test('a record that is not an object holds no fields', () => {
+    expect(json(writeSynxl([{ id: 1 }, null as never, 'ab' as never]))).toEqual([{ id: 1 }, { id: null }, { id: null }]);
+  });
+
+  test('records keep their order when two field lists take turns', () => {
+    const doc = parseSynxl('!synxl 1\n!fields a\n1\n!fields b\n2\n');
+    doc.records.push(doc.records[0]);
+    expect(json(writeSynxl(doc))).toEqual([{ a: 1 }, { b: 2 }, { a: 1 }]);
+  });
+
+  test('a promoted column keeps its constraints, and no rows keep the schema', () => {
+    const doc = parseSynxl('!synxl 1\n!fields id ; note[required, max:9]\n1 ; a\n');
+    doc.records[0].values.note = 'a\nb';
+    expect(writeSynxl(doc)).toContain('!fields id; note[required, max:9, block]');
+    expect(writeSynxl(parseSynxl('!synxl 1\n!fields a ; b\n'))).toBe('!synxl 1\n!fields a; b\n');
+  });
+
+  test('a secret stays on its line as its mask', () => {
+    const secret = Synx.parse<{ k: never }>('!active\nk:secret hunter2').k;
+    expect(writeSynxl([{ k: secret }])).toBe('!synxl 1\n!fields k\n[SECRET]\n');
+  });
+});
+
+describe('writeSynxl and a document record that is not an object', () => {
+  test.each([null, undefined, 5, 's', [1]])('%j is written as an all-null record', values => {
+    const fields = { fields: [{ name: 'a', block: false, decl: 'a' }] };
+    const doc = { records: [{ values: values as never, fields }, { values: { a: 1 }, fields }], fieldLists: [fields], diagnostics: [] };
+    expect(writeSynxl(doc as never)).toBe('!synxl 1\n!fields a\n;\n1\n');
+  });
+});
+
+describe('a list in a block that would not read back is refused', () => {
+  test('an empty object in a list', () => {
+    for (const m of [[{}], [1, {}, 2]]) {
+      expect(() => writeSynxl([{ id: 1, m }] as any)).toThrow('a list holds an empty object');
+    }
+  });
+
+  test('an item that ends with an empty group, with another item after it', () => {
+    const refused: unknown[] = [
+      [{ b: {} }, 1],
+      [{ a: 1, c: { d: {} } }, 1],
+      [{ a: 1, l: [1, { z: {} }] }, 'x'],
+    ];
+    for (const m of refused) {
+      expect(() => writeSynxl([{ id: 1, t: { m } }] as any))
+        .toThrow('a list item ends with an empty group and another item follows');
+    }
+    for (const m of [[1, { b: {} }], [{ b: {}, c: { x: 1 } }, 1]]) {
+      const records = [{ id: 1, t: { m } }];
+      expect(parseSynxl(writeSynxl(records as any)).records.map(r => r.values)).toEqual(records);
+    }
+  });
+});
+
+describe('what the writers used to lose', () => {
+  test('a value the column type reads as null goes to a block', () => {
+    for (const [decl, value] of [['bool', 123456789], ['int', 1.5], ['int', true], ['float', false]] as const) {
+      const fields = { fields: [{ name: 'id', block: false, decl: 'id' }, { name: 'a', block: false, decl: `a(${decl})`, type: decl }] };
+      const doc = { records: [{ values: { id: 1, a: value }, fields }], fieldLists: [fields], diagnostics: [] };
+      expect(parseSynxl(writeSynxl(doc as any)).records[0].values.a).toBe(value);
+    }
+  });
+
+  test('a text with both quotes and whitespace at its edges keeps the whitespace', () => {
+    for (const s of [' "\'', 'a"b\' ']) {
+      for (const value of [{ l: [s] }, { k: s }]) expect(Synx.parse(Synx.stringify(value as any))).toEqual(value);
+      const records = [{ id: 1, m: [s], k: { t: s } }];
+      expect(parseSynxl(writeSynxl(records as any)).records.map(r => r.values)).toEqual(records);
+    }
+  });
+
+  test('a list item with a bare CR is written', () => {
+    const records = [{ id: 1, m: ['x\ry'] }];
+    expect(parseSynxl(writeSynxl(records as any)).records.map(r => r.values)).toEqual(records);
+  });
+});
+
+// B-093.2: SYNX takes a value's outer quotes off, so a text that begins and
+// ends with its own has to stand in another pair.
+describe('a text quoted in itself that holds both kinds of quotes', () => {
+  test('keeps its quotes through stringify', () => {
+    const tree = { l: ["'a\"b'", "\"a'b\""], k: "'a\"b'" };
+    expect(Synx.parse(Synx.stringify(tree))).toEqual(tree);
+  });
+});
+
+// After a key, `#` and `//` begin a comment, so such a value cannot share the
+// `- ` line.
+describe('a value that looks like a comment in a list item', () => {
+  test('is written below the dash line', () => {
+    const tree: any = { t: [{ _value: '#', n: {} }], u: [{ a: '//x' }, { a: '#', b: [] }] };
+    expect(Synx.parse(Synx.stringify(tree))).toEqual(tree);
+    expect(Synx.parse(Synx.decompile(Synx.compile(Synx.stringify(tree))))).toEqual(tree);
   });
 });

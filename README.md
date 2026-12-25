@@ -191,7 +191,7 @@ Add `!active` on the first line and your config comes alive — with logic built
 
 ## Features
 
-This extension provides complete SYNX v3.6 language support for Visual Studio Code:
+This extension provides complete SYNX language support for Visual Studio Code:
 
 | Feature | Description |
 |---|---|
@@ -325,7 +325,7 @@ See [`tree-sitter-synx/README.md`](tree-sitter-synx/README.md). Queries live in 
 
 ## Fuzzing
 
-Three `cargo-fuzz` targets exercise the parser, binary codec, and formatter:
+Four `cargo-fuzz` targets exercise the parser, binary codec, formatter, and SYNXL reader:
 
 ```bash
 cd crates/synx-core
@@ -334,7 +334,7 @@ cargo +nightly fuzz run fuzz_parse -- -max_total_time=60
 
 In practice we’ve run `fuzz_parse` at scale (≈ **50M executions** across a large corpus); the parser/engine held up after fixing a single root-cause formatting panic.
 
-See [`crates/synx-core/fuzz/README.md`](crates/synx-core/fuzz/README.md) and the checked-in coverage report at `crates/synx-core/fuzz/coverage/fuzz_parse/html/`.
+See [`crates/synx-core/fuzz/README.md`](crates/synx-core/fuzz/README.md).
 
 ---
 
@@ -352,6 +352,8 @@ integrations/vscode/synx-vscode/src/
 ├── formatter.ts      # Formatting provider (2-space indent, trim)
 ├── commands.ts       # Convert, Freeze, Preview commands
 ├── colors.ts         # Color provider (#hex inline swatches)
+├── comment-styles.ts # Comment highlighting
+├── nesting-colors.ts # Nesting-level colors
 └── inlay-hints.ts    # Inlay hints for :calc results
 ```
 
@@ -383,7 +385,7 @@ The extension validates your `.synx` files in real time:
 
 ## Performance
 
-SYNX v3.6 uses a unified Rust core with native bindings. Real benchmark results on a 110-key config (2.5 KB):
+SYNX uses a unified Rust core with native bindings. Benchmark results on a 110-key config (2.5 KB), measured on 3.6 (April 2026). Later releases are considerably faster — see the speed tables for 3.8.0 and 3.8.1 in [CHANGELOG.md](CHANGELOG.md).
 
 ### Rust (criterion, direct)
 
@@ -411,7 +413,7 @@ SYNX v3.6 uses a unified Rust core with native bindings. Real benchmark results 
 | `synx_native.parse` (2.5 KB) | 55.44 µs |
 | `yaml.safe_load` (2.5 KB) | 3,698 µs |
 
-> SYNX parses **67× faster** than YAML in Python. In Node.js, the pure TS parser matches Rust direct speed at ~39 µs.
+> SYNX parses **67× faster** than YAML in Python. In Node.js, the pure TS parser matched Rust direct speed at ~39 µs.
 
 ## LLM SYNX Format Compatibility
 
@@ -522,7 +524,7 @@ dotnet add package APERTURESyndicate.Synx
 # Browse: https://www.nuget.org/packages/APERTURESyndicate.Synx
 ```
 
-Until **`APERTURESyndicate.Synx`** appears on nuget.org, consume the library from this repo: `dotnet add reference parsers/dotnet/src/Synx.Core/Synx.Core.csproj`, or `dotnet pack parsers/dotnet/src/Synx.Core/Synx.Core.csproj -c Release -o artifacts/nuget` and add `artifacts/nuget` as a local feed. Details: [`parsers/dotnet/README.md`](parsers/dotnet/README.md).
+To consume the library from this repo instead: `dotnet add reference parsers/dotnet/src/Synx.Core/Synx.Core.csproj`, or `dotnet pack parsers/dotnet/src/Synx.Core/Synx.Core.csproj -c Release -o artifacts/nuget` and add `artifacts/nuget` as a local feed. Details: [`parsers/dotnet/README.md`](parsers/dotnet/README.md).
 
 ### Maintainer: publish C# to NuGet
 
@@ -545,8 +547,8 @@ Unified API surface across runtimes. Since 3.6.3, C++, Dart, Go, Java, and Swift
 | Rust core (`synx-core`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | Canonical reference; full `Options` |
 | CLI (`synx`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | `synx parse`, `synx diff`, `synx query`, … |
 | JavaScript / TypeScript ([`packages/synx-js`](packages/synx-js/)) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | Pure TypeScript — npm `@aperturesyndicate/synx-format` |
-| C++17 ([`parsers/cpp`](parsers/cpp/)) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | CMake project; `synx_tests.exe` 42 / 42 |
-| Dart 3 ([`parsers/dart`](parsers/dart/)) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | Pure Dart; `dart test` 37 / 37 |
+| C++17 ([`parsers/cpp`](parsers/cpp/)) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | CMake project |
+| Dart 3 ([`parsers/dart`](parsers/dart/)) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | Pure Dart |
 | C# / .NET 8 ([`parsers/dotnet`](parsers/dotnet/)) | ✅ | ✅ | ✅ | ✅ (`ToJson`) | ✅ | ✅ | ✅ | ✅ | NuGet `APERTURESyndicate.Synx` |
 | Go ([`parsers/go`](parsers/go/)) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | Pure Go (no cgo); `go test ./...` clean |
 | Java 17 ([`parsers/java`](parsers/java/)) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | Maven `com.aperturesyndicate:synx` |
@@ -568,7 +570,7 @@ Behavior notes:
 
 - The tables above cover the **SYNX** API. **SYNXL** (`.synxl`) is a separate surface, currently implemented only in `synx-core`, the CLI, `packages/synx-js`, and `bindings/python` — see [Implementation status](#implementation-status).
 - Browser WASM runs without host filesystem/env integration by default.
-- C FFI, Kotlin/JVM (JNA), and WASM `stringify` use JSON strings at the boundary for stable cross-language interop.
+- C FFI, Kotlin/JVM (JNA), and WASM `stringify` use JSON strings at the boundary for stable cross-language interop. WASM `stringify` returns `""` for invalid JSON; `stringify_strict` throws instead.
 - This table documents API compatibility only; it does not change parser performance characteristics.
 
 ## Quick SYNX Syntax Reference
@@ -613,8 +615,9 @@ prompt |+
 ```synx
 !active
 
-port:env PORT
+db_host:env DB_HOST
 port:env:default:8080 PORT
+base_hp 100
 boss_hp:calc base_hp * 5
 greeting:random
   - Hello!
@@ -623,6 +626,7 @@ loot:random 70 20 10
   - common
   - rare
   - legendary
+admin_email admin@example.com
 support_email:alias admin_email
 api_key:secret sk-1234567890
 tags:unique
@@ -631,7 +635,9 @@ tags:unique
   - action
 database:include ./db.synx
 theme:default dark
-greeting:template Hello, {first_name} {last_name}!
+first_name Ada
+last_name Lovelace
+welcome:template Hello, {first_name} {last_name}!
 colors:split red, green, blue
 csv:join
   - a
@@ -643,6 +649,7 @@ currency:geo
 prompt_block:prompt:AppConfig
   app_name MyCoolApp
   version 2.1.0
+base_rate 100
 ref_value:ref:calc:*2 base_rate
 label:i18n
   en Hello
@@ -650,9 +657,10 @@ label:i18n
 volume:clamp:0:100 150
 price:round:2 19.999
 price:format:%.2f 19.9
-result:map:status_labels
-  - 200
-  - 404
+status 404
+result:map:status
+  - 200 OK
+  - 404 Not Found
 instance_id:once:uuid
 app_ok:version:>=:1.0.0 1.2.3
 flags:watch ./flags.synx
@@ -661,6 +669,8 @@ api:spam:5:60 https://api.example.com
 banner:vision ./sunset.png
 recording:audio ./welcome.mp3
 db:import ./config/db.synx
+base
+  port 8080
 production:inherit base
   host prod.example.com
 shouted:replace:l:L Hello there

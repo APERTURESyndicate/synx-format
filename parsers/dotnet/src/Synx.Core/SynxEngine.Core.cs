@@ -60,6 +60,7 @@ public static partial class SynxEngine
         /// <summary>Root `:include` keys the pre-pass already resolved: key → (path, root).</summary>
         public required Dictionary<string, (string Path, SynxValue Root)> Preresolved { get; init; }
         public required List<string> RootSpecial { get; init; }
+        public readonly Dictionary<Dictionary<string, SynxValue>, CalcKeys> CalcKeys = new(ReferenceEqualityComparer.Instance);
         /// <summary>One key buffer per depth: an object's keys are fixed during its pass.</summary>
         public readonly List<string[]> KeyBuffers = [];
         /// <summary>
@@ -120,16 +121,30 @@ public static partial class SynxEngine
         if (t_openIncludes is { Count: > 0 } open) open.RemoveAt(open.Count - 1);
     }
 
-    public static void Resolve(SynxParseResult result, SynxOptions options)
+    public static void Resolve(SynxParseResult result, SynxOptions options) => ResolveScoped(result, options, false);
+
+    /// <param name="inSecret">The document is included under <c>:secret</c>: every value in it is one.</param>
+    private static void ResolveScoped(SynxParseResult result, SynxOptions options, bool inSecret)
     {
         if (result.Mode != SynxMode.Active)
             return;
-        if (options.IncludeDepth == 0 && t_openIncludes is not { Count: > 0 })
+        var isTop = options.IncludeDepth == 0 && t_openIncludes is not { Count: > 0 };
+        if (isTop)
         {
             t_includeReads = 0;
             t_readBytes = 0;
+            t_expansion = 0;
+            CloseLocks();
         }
+        try { ResolveDocument(result, options, inSecret); }
+        finally
+        {
+            if (isTop) CloseLocks();
+        }
+    }
 
+    private static void ResolveDocument(SynxParseResult result, SynxOptions options, bool inSecret)
+    {
         var metadata = result.Metadata;
         var useDirectives = result.Uses;
 
@@ -138,7 +153,7 @@ public static partial class SynxEngine
             ? new SynxWasmRuntime()
             : null;
         var wasm = options.WasmRuntime ?? ownedWasm;
-        var packagesMap = LoadPackages(useDirectives, options, wasm);
+        var packagesMap = LoadPackages(useDirectives, options, wasm, inSecret);
 
         if (ownedWasm != null && ownedWasm.MarkerNames.Count > 0)
         {
@@ -146,7 +161,7 @@ public static partial class SynxEngine
             options.WasmRuntime = ownedWasm;
         }
 
-        var includesMap = LoadIncludes(result.Includes, options);
+        var includesMap = LoadIncludes(result.Includes, options, inSecret);
 
         // ── `:include` / `:import` root keys double as aliases, so `{leaf:key}` works ──
         // The marker of the same key takes this result instead of resolving the file
@@ -163,14 +178,15 @@ public static partial class SynxEngine
                 if (value is not SynxValue.Str pathVal) continue;
                 try
                 {
-                    var full = JailPath(options.BasePath ?? ".", pathVal.Value);
+                    var full = JailPath(options.BasePath ?? ".", pathVal.Value, pathVal.Value);
                     CheckFileSize(full);
-                    var included = ReadAndResolve(full, pathVal.Value, options);
+                    var secret = inSecret || meta.IsSecret;
+                    var included = ReadAndResolve(full, pathVal.Value, options, secret);
                     preresolved[key] = (pathVal.Value, included.Root);
                     // safety: the tree is also what `{leaf:key}` reads. Under `:secret` that
                     // scope gets the masked tree, or `x {password:db}` printed what
                     // `db:secret:include` hid.
-                    includesMap.TryAdd(key, meta.Markers.Contains("secret")
+                    includesMap.TryAdd(key, secret
                         ? MaskSecretValue(CloneValue(included.Root))
                         : included.Root);
                 }
@@ -211,6 +227,7 @@ public static partial class SynxEngine
         // in the document it stands. The value comes back for the key's own turn (its
         // subtree and its marker chain), and what that produces is masked again.
         var secretOriginals = new Dictionary<string, Dictionary<string, SynxValue>>(StringComparer.Ordinal);
+        SpreadItemSecrets(result.Root, metadata);
         MaskSecretLiterals(result.Root, metadata, "", secretOriginals);
 
         if (result.Root is SynxValue.Obj resolveRoot)
@@ -229,11 +246,11 @@ public static partial class SynxEngine
                 RootSpecial = rootSpecial,
                 SecretOriginals = secretOriginals,
             };
-            ResolveValue(ctx, resolveRoot.Map, metadata.Count > 0 ? "" : null, 0);
+            ResolveValue(ctx, resolveRoot.Map, metadata.Count > 0 ? "" : null, 0, inSecret);
         }
 
         // ── Validate field constraints, then types (global, by field name) ──
-        ValidateFields(result.Root, constraintRegistry, typeRegistry);
+        ValidateFields(result.Root, constraintRegistry, typeRegistry, inSecret);
     }
 
     /// <summary>
@@ -242,7 +259,11 @@ public static partial class SynxEngine
     /// After all keys, the <c>{…}</c> interpolation pass. <paramref name="path"/> is null
     /// when the document has no metadata at all.
     /// </summary>
-    private static void ResolveValue(Ctx ctx, Dictionary<string, SynxValue> map, string? path, int depth)
+    /// <param name="inSecret">
+    /// The object lies in a group under <c>:secret</c>: every value in it is one, masked when
+    /// the group's own turn comes.
+    /// </param>
+    private static void ResolveValue(Ctx ctx, Dictionary<string, SynxValue> map, string? path, int depth, bool inSecret)
     {
         if (depth >= MaxResolveDepth)
         {
@@ -274,8 +295,10 @@ public static partial class SynxEngine
         for (var i = 0; i < count; i++)
         {
             var key = keys[i];
+            var childInSecret = inSecret;
             if (originals != null && originals.Remove(key, out var original))
             {
+                childInSecret = true;
                 map[key] = original;
                 // Secrets nested in it stay masked until their own turn.
                 if (original is SynxValue.Obj or SynxValue.Arr)
@@ -285,20 +308,20 @@ public static partial class SynxEngine
             switch (child)
             {
                 case SynxValue.Obj o:
-                    ResolveValue(ctx, o.Map, ChildPath(path, key), depth + 1);
+                    ResolveValue(ctx, o.Map, ChildPath(path, key), depth + 1, childInSecret);
                     break;
                 case SynxValue.Arr a:
                     var listPath = ChildPath(path, key);
                     for (var idx = 0; idx < a.Items.Count; idx++)
                     {
                         if (a.Items[idx] is SynxValue.Obj io)
-                            ResolveValue(ctx, io.Map, listPath == null ? null : ItemPath(listPath, idx), depth + 1);
+                            ResolveValue(ctx, io.Map, listPath == null ? null : ItemPath(listPath, idx), depth + 1, childInSecret);
                     }
                     break;
             }
             if (mm != null && mm.TryGetValue(key, out var meta))
             {
-                ApplyMarkers(ctx, map, key, meta, path!);
+                ApplyMarkers(ctx, map, key, meta, path!, depth, inSecret);
             }
             if (!hasBrace && map[key] is SynxValue.Str s && s.Value.Contains('{'))
                 hasBrace = true;
@@ -311,9 +334,20 @@ public static partial class SynxEngine
             var key = keys[i];
             if (map[key] is SynxValue.Str s && s.Value.Contains('{'))
             {
-                var res = ResolveInterpolation(s.Value, ctx.Root, map, ctx.Includes);
-                if (res != s.Value)
+                // safety: the text may grow by what is left of the budget and no
+                // further — one 4 MiB value named from 600 keys was 2.4 GiB.
+                var length = SynxNum.Utf8Len(s.Value);
+                var res = ResolveInterpolation(s.Value, ctx.Root, map, ctx.Includes, length + Room);
+                if (res == null)
+                {
+                    Spend();
+                    map[key] = new SynxValue.Str(LimitErr);
+                }
+                else if (res != s.Value)
+                {
+                    Charge(Math.Max(0, SynxNum.Utf8Len(res) - length));
                     map[key] = new SynxValue.Str(res);
+                }
             }
         }
     }
@@ -345,21 +379,11 @@ public static partial class SynxEngine
     /// symlink or junction inside the base that leads out of it passed the jail:
     /// <c>x:include link/secret.synx</c> read the file outside.
     /// </summary>
-    private static string RealPath(string path)
+    private static string RealPath(string path) => SynxLinks.Resolve(Path.GetFullPath(path), static at =>
     {
-        var full = Path.GetFullPath(path);
-        var root = Path.GetPathRoot(full) ?? "";
-        var current = root;
-        foreach (var segment in full[root.Length..].Split(
-                     [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
-        {
-            current = Path.Combine(current, segment);
-            FileSystemInfo info = Directory.Exists(current) ? new DirectoryInfo(current) : new FileInfo(current);
-            if (info.LinkTarget != null && info.ResolveLinkTarget(returnFinalTarget: true) is { } target)
-                current = target.FullName;
-        }
-        return current;
-    }
+        FileSystemInfo info = Directory.Exists(at) ? new DirectoryInfo(at) : new FileInfo(at);
+        return info.LinkTarget;
+    });
 
     /// <summary>Whether a component of <paramref name="filePath"/> is a DOS device name, with or without an extension.</summary>
     internal static bool HasDeviceName(string filePath)
@@ -378,16 +402,16 @@ public static partial class SynxEngine
     }
 
     /// <summary>Resolve <paramref name="filePath"/> inside <paramref name="baseDir"/> or throw (Rust <c>jail_path</c>).</summary>
-    private static string JailPath(string baseDir, string filePath)
+    private static string JailPath(string baseDir, string filePath, string shown)
     {
         if (filePath.Length > 0 && filePath[0] is '/' or '\\')
-            throw new InvalidOperationException($"SECURITY: rooted paths are not allowed: '{filePath}'");
+            throw new InvalidOperationException($"SECURITY: rooted paths are not allowed: '{shown}'");
         if (Path.IsPathFullyQualified(filePath))
-            throw new InvalidOperationException($"SECURITY: absolute paths are not allowed: '{filePath}'");
+            throw new InvalidOperationException($"SECURITY: absolute paths are not allowed: '{shown}'");
         // safety: `NUL`, `con.txt` or `COM1` in any directory opens a device on Windows;
         // synx-core reaches the disk through a verbatim path, where these are missing files.
         if (OperatingSystem.IsWindows() && HasDeviceName(filePath))
-            throw new InvalidOperationException($"file not found: {filePath}");
+            throw new InvalidOperationException($"file not found: {shown}");
         if (baseDir.Length == 0) baseDir = ".";
         // A base that cannot be resolved refuses instead of jailing nothing.
         if (!Directory.Exists(baseDir))
@@ -398,17 +422,45 @@ public static partial class SynxEngine
         {
             var full = RealPath(joined);
             if (!IsSubPath(baseCanon, full))
-                throw new InvalidOperationException($"SECURITY: path escapes base directory: '{filePath}'");
+                throw new InvalidOperationException($"SECURITY: path escapes base directory: '{shown}'");
             return full;
         }
         // The file may not exist yet — at least verify no `..` escapes. Judged by the path
         // as the document wrote it, segment by segment: a base directory named `a..b`
         // is no traversal.
         if (Array.IndexOf(filePath.Split('/', '\\'), "..") >= 0)
-            throw new InvalidOperationException($"SECURITY: path traversal detected: '{filePath}'");
+            throw new InvalidOperationException($"SECURITY: path traversal detected: '{shown}'");
         if (!IsSubPath(baseCanon, joined))
-            throw new InvalidOperationException($"SECURITY: path escapes base directory: '{filePath}'");
+            throw new InvalidOperationException($"SECURITY: path escapes base directory: '{shown}'");
         return joined;
+    }
+
+    /// <summary>
+    /// A file's path as an error may quote it.
+    /// safety: under <c>:secret</c> the value is hidden whatever it is used for. Most often it
+    /// is a path only by mistake — <c>password:secret:include hunter2</c>.
+    /// </summary>
+    private static string PathToShow(string path, bool secret) => secret ? "[SECRET]" : path;
+
+    /// <summary>
+    /// The text of a failed file read. Only the engine's own messages are passed on: the
+    /// system's quote the absolute path, secret or not.
+    /// </summary>
+    private static string FileError(Exception e, string shown) =>
+        e is InvalidOperationException ? e.Message : "cannot read file: " + shown;
+
+    /// <summary>
+    /// The error <c>:calc</c> leaves. What it quotes is a piece of the expression, which under
+    /// <c>:secret</c> is the value.
+    /// </summary>
+    private static string CalcError(string? message, bool secret)
+    {
+        var text = message ?? "";
+        var open = text.IndexOf('\'');
+        var close = text.LastIndexOf('\'');
+        return secret && open >= 0 && open < close
+            ? "CALC_ERR: " + text[..(open + 1)] + "[SECRET]" + text[close..]
+            : "CALC_ERR: " + text;
     }
 
     private static void CheckFileSize(string path)
@@ -484,7 +536,7 @@ public static partial class SynxEngine
     }
 
     /// <summary>Reads an included document and resolves it, refusing a cycle (<see cref="IncludeEnter"/>).</summary>
-    private static SynxParseResult ReadAndResolve(string full, string shownPath, SynxOptions options)
+    private static SynxParseResult ReadAndResolve(string full, string shownPath, SynxOptions options, bool inSecret)
     {
         IncludeEnter(full, shownPath);
         try
@@ -495,7 +547,7 @@ public static partial class SynxEngine
                 var child = CloneOptions(options);
                 child.IncludeDepth = options.IncludeDepth + 1;
                 child.BasePath = Path.GetDirectoryName(full) ?? ".";
-                Resolve(parsed, child);
+                ResolveScoped(parsed, child, inSecret);
             }
             return parsed;
         }
@@ -505,7 +557,7 @@ public static partial class SynxEngine
         }
     }
 
-    private static Dictionary<string, SynxValue> LoadIncludes(List<SynxIncludeDirective> directives, SynxOptions options)
+    private static Dictionary<string, SynxValue> LoadIncludes(List<SynxIncludeDirective> directives, SynxOptions options, bool inSecret)
     {
         var map = new Dictionary<string, SynxValue>(StringComparer.Ordinal);
         var baseDir = options.BasePath ?? ".";
@@ -516,9 +568,9 @@ public static partial class SynxEngine
         {
             try
             {
-                var full = JailPath(baseDir, inc.Path);
+                var full = JailPath(baseDir, inc.Path, inc.Path);
                 CheckFileSize(full);
-                map[inc.Alias] = ReadAndResolve(full, inc.Path, options).Root;
+                map[inc.Alias] = ReadAndResolve(full, inc.Path, options, inSecret).Root;
             }
             catch
             {
@@ -547,7 +599,8 @@ public static partial class SynxEngine
     private static Dictionary<string, SynxValue> LoadPackages(
         List<SynxUseDirective> directives,
         SynxOptions options,
-        SynxWasmRuntime? wasm)
+        SynxWasmRuntime? wasm,
+        bool inSecret)
     {
         var map = new Dictionary<string, SynxValue>(StringComparer.Ordinal);
         var pkgBase = options.PackagesPath ?? "./synx_packages";
@@ -567,14 +620,15 @@ public static partial class SynxEngine
             if (!IsSafeRelative(ud.Package)) continue;
             var pkgDir = Path.Combine(pkgRoot, ud.Package);
             if (!Directory.Exists(pkgDir)) continue;
+            if (PackageFile(Path.Combine(pkgDir, "synx-pkg.synx"), options) is not { } manifest) continue;
 
-            if (wasm != null && IsMarkerPackage(pkgDir))
+            if (wasm != null && IsMarkerPackage(manifest))
             {
-                var wasmPath = ReadManifestWasm(pkgDir)
-                    ?? Path.Combine(pkgDir, "src", "main.wasm");
-                var caps = ReadManifestCapabilities(pkgDir);
+                var wasmPath = PackageFile(ReadManifestWasm(manifest, pkgDir)
+                    ?? Path.Combine(pkgDir, "src", "main.wasm"), options);
+                var caps = ReadManifestCapabilities(manifest);
 
-                if (File.Exists(wasmPath))
+                if (wasmPath != null && File.Exists(wasmPath))
                 {
                     try
                     {
@@ -588,23 +642,23 @@ public static partial class SynxEngine
                 continue;
             }
 
-            var entry = ReadManifestMain(pkgDir)
+            var entry = ReadManifestMain(manifest, pkgDir)
                 ?? Path.Combine(pkgDir, "src", "main.synx");
 
-            if (!File.Exists(entry)) continue;
+            if (!File.Exists(entry) || PackageFile(entry, options) is not { } opened) continue;
             var isOpen = false;
             try
             {
-                CheckFileSize(entry);
-                IncludeEnter(RealPath(entry), ud.Package);
+                CheckFileSize(opened);
+                IncludeEnter(RealPath(opened), ud.Package);
                 isOpen = true;
-                var parsed = SynxParserCore.Parse(ReadText(entry, ud.Package));
+                var parsed = SynxParserCore.Parse(ReadText(opened, ud.Package));
                 if (parsed.Mode == SynxMode.Active)
                 {
                     var child = CloneOptions(options);
                     child.IncludeDepth = options.IncludeDepth + 1;
                     child.BasePath = Path.GetDirectoryName(entry) ?? pkgDir;
-                    Resolve(parsed, child);
+                    ResolveScoped(parsed, child, inSecret);
                 }
                 map[ud.Alias] = parsed.Root;
             }
@@ -621,6 +675,30 @@ public static partial class SynxEngine
     }
 
     /// <summary>
+    /// The path to open for a package file, or null when it exists and really lies outside the
+    /// base directory.
+    /// safety: a link or junction put in <c>synx_packages</c> would have any file of the user's
+    /// read as a package. What is opened is the path that was checked, not the one with the
+    /// links still in it. A host that names a packages path vouches for it.
+    /// </summary>
+    private static string? PackageFile(string file, SynxOptions options)
+    {
+        if (options.PackagesPath != null) return file;
+        try
+        {
+            var baseDir = string.IsNullOrEmpty(options.BasePath) ? "." : options.BasePath;
+            var real = RealPath(file);
+            if (!File.Exists(real)) return real;
+            return IsSubPath(RealPath(baseDir), real) ? real : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException
+                                      or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
     /// A relative path that stays inside its base: no leading <c>/</c> or <c>\</c>, no <c>:</c>
     /// anywhere, no <c>..</c> segment. Judged by text only (Rust <c>is_contained_relative</c>).
     /// </summary>
@@ -628,9 +706,8 @@ public static partial class SynxEngine
         p.Length > 0 && p[0] is not ('/' or '\\') && !p.Contains(':') && !Path.IsPathRooted(p)
         && Array.IndexOf(p.Split('/', '\\'), "..") < 0;
 
-    private static bool IsMarkerPackage(string pkgDir)
+    private static bool IsMarkerPackage(string manifest)
     {
-        var manifest = Path.Combine(pkgDir, "synx-pkg.synx");
         if (!File.Exists(manifest)) return false;
         foreach (var line in File.ReadLines(manifest))
         {
@@ -643,9 +720,8 @@ public static partial class SynxEngine
         return false;
     }
 
-    private static string? ReadManifestMain(string pkgDir)
+    private static string? ReadManifestMain(string manifest, string pkgDir)
     {
-        var manifest = Path.Combine(pkgDir, "synx-pkg.synx");
         if (!File.Exists(manifest)) return null;
         foreach (var line in File.ReadLines(manifest))
         {
@@ -664,9 +740,8 @@ public static partial class SynxEngine
         return null;
     }
 
-    private static string? ReadManifestWasm(string pkgDir)
+    private static string? ReadManifestWasm(string manifest, string pkgDir)
     {
-        var manifest = Path.Combine(pkgDir, "synx-pkg.synx");
         if (!File.Exists(manifest)) return null;
         foreach (var line in File.ReadLines(manifest))
         {
@@ -686,9 +761,8 @@ public static partial class SynxEngine
         return null;
     }
 
-    private static SynxWasmCapabilities ReadManifestCapabilities(string pkgDir)
+    private static SynxWasmCapabilities ReadManifestCapabilities(string manifest)
     {
-        var manifest = Path.Combine(pkgDir, "synx-pkg.synx");
         if (!File.Exists(manifest)) return new SynxWasmCapabilities();
         foreach (var line in File.ReadLines(manifest))
         {
@@ -720,6 +794,23 @@ public static partial class SynxEngine
                 inherits.Add((key, parents));
         }
 
+        if (inherits.Count == 0) return;
+        // Root groups marked `:secret`: what is inherited from them stays secret.
+        var secretGroups = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (key, meta) in rootMeta)
+            if (meta.IsSecret) secretGroups.Add(key);
+        // perf: the declarations nested under each `object.field`, found once; every
+        // inherited field used to walk the whole metadata table for them.
+        var nestedIndex = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        void Index(string path)
+        {
+            if (TwoSegmentHead(path) is not { } head) return;
+            if (!nestedIndex.TryGetValue(head, out var paths))
+                nestedIndex[head] = paths = [];
+            paths.Add(path);
+        }
+        foreach (var path in metadata.Keys) Index(path);
+
         var map = rootObj.Map;
         foreach (var (childKey, parents) in inherits)
         {
@@ -731,16 +822,30 @@ public static partial class SynxEngine
             // object each field came from (null = the child itself).
             var merged = new Dictionary<string, SynxValue>(StringComparer.Ordinal);
             var source = new Dictionary<string, string?>(StringComparer.Ordinal);
+            var withinBudget = true;
             foreach (var parentName in parents)
             {
-                if (map.TryGetValue(parentName, out var pv) && pv is SynxValue.Obj po)
+                if (!map.TryGetValue(parentName, out var pv) || pv is not SynxValue.Obj po) continue;
+                foreach (var (k, v) in po.Map)
                 {
-                    foreach (var (k, v) in po.Map)
+                    // Every inherited field is a copy, charged to the budget.
+                    if (TryValueCost(v, Room, out var cost, out _))
+                        withinBudget = Charge(cost + SynxNum.Utf8Len(k));
+                    else
                     {
-                        merged[k] = CloneValue(v);
-                        source[k] = parentName;
+                        Spend();
+                        withinBudget = false;
                     }
+                    if (!withinBudget) break;
+                    merged[k] = CloneValue(v);
+                    source[k] = parentName;
                 }
+                if (!withinBudget) break;
+            }
+            if (!withinBudget)
+            {
+                map[childKey] = new SynxValue.Str(LimitErr);
+                continue;
             }
             foreach (var (k, v) in childObj.Map)
             {
@@ -756,19 +861,58 @@ public static partial class SynxEngine
             foreach (var (k, src) in source)
             {
                 var from = src ?? childKey;
+                // safety: declarations are copied as well, and nothing copies outside the budget.
                 if (metadata.TryGetValue(SynxParserCore.KeySegment(from), out var fromMeta) && fromMeta.TryGetValue(k, out var m))
-                    top[k] = CloneMeta(m);
-                if (src != null)
                 {
-                    var prefix = SynxParserCore.KeySegment(src) + "." + SynxParserCore.KeySegment(k);
-                    foreach (var (path, mm) in metadata)
+                    // safety: with its `:split` the text becomes many values in every child.
+                    if (src != null && !Charge(MetaCost(k, m) + SplitCost(merged.GetValueOrDefault(k), m)))
                     {
-                        if (!path.StartsWith(prefix, StringComparison.Ordinal)) continue;
-                        var rest = path[prefix.Length..];
-                        if (rest.Length > 0 && rest[0] != '.') continue;
-                        nested.Add((childSeg + "." + SynxParserCore.KeySegment(k) + rest, CloneMetaMap(mm)));
+                        withinBudget = false;
+                        break;
+                    }
+                    top[k] = CloneMeta(m);
+                }
+                if (src == null) continue;
+                // safety: a copy of a field of a `:secret` group is that field. The copies
+                // were taken before the group was masked and carried no mark of their own,
+                // so the child printed all the parent hid.
+                if (secretGroups.Contains(src))
+                {
+                    top.TryGetValue(k, out var declared);
+                    if (declared is not { IsSecret: true })
+                    {
+                        if (!Charge(2 * ValueCost + SynxNum.Utf8Len(k)))
+                        {
+                            withinBudget = false;
+                            break;
+                        }
+                        declared ??= new SynxMeta();
+                        declared.Markers.Insert(0, "secret");
+                        top[k] = declared;
                     }
                 }
+                var prefix = SynxParserCore.KeySegment(src) + "." + SynxParserCore.KeySegment(k);
+                if (!nestedIndex.TryGetValue(prefix, out var paths)) continue;
+                foreach (var path in paths)
+                {
+                    if (!metadata.TryGetValue(path, out var mm)) continue;
+                    long split = 0;
+                    if (ValueBelow(merged.GetValueOrDefault(k), path[prefix.Length..].TrimStart('.')) is SynxValue.Obj group)
+                        foreach (var (key, meta) in mm)
+                            split += SplitCost(group.Map.GetValueOrDefault(key), meta);
+                    if (!Charge(MetaMapCost(mm) + SynxNum.Utf8Len(path) + split))
+                    {
+                        withinBudget = false;
+                        break;
+                    }
+                    nested.Add((childSeg + "." + SynxParserCore.KeySegment(k) + path[prefix.Length..], CloneMetaMap(mm)));
+                }
+                if (!withinBudget) break;
+            }
+            if (!withinBudget)
+            {
+                map[childKey] = new SynxValue.Str(LimitErr);
+                continue;
             }
             map[childKey] = new SynxValue.Obj(merged);
             if (top.Count == 0)
@@ -776,8 +920,24 @@ public static partial class SynxEngine
             else
                 metadata[childSeg] = top;
             foreach (var (path, mm) in nested)
+            {
+                // A later child may inherit from this one: its copies are indexed too.
+                if (!metadata.ContainsKey(path)) Index(path);
                 metadata[path] = mm;
+            }
         }
+    }
+
+    /// <summary>The <c>object.field</c> a nested metadata path starts with; null for a shorter path.</summary>
+    private static string? TwoSegmentHead(string path)
+    {
+        var dots = 0;
+        for (var i = 0; i < path.Length; i++)
+        {
+            if (path[i] == '\\') i++;
+            else if (path[i] == '.' && ++dots == 2) return path[..i];
+        }
+        return dots == 1 ? path : null;
     }
 
     private static SynxMeta CloneMeta(SynxMeta m) => new()
@@ -891,7 +1051,7 @@ public static partial class SynxEngine
     /// Constraints then type for every field of the tree, in one walk. A value the per-key
     /// pass already turned into an error is not measured against constraints again.
     /// </summary>
-    private static void ValidateFields(SynxValue value, Dictionary<string, SynxConstraints> constraints, Dictionary<string, string> types)
+    private static void ValidateFields(SynxValue value, Dictionary<string, SynxConstraints> constraints, Dictionary<string, string> types, bool inSecret)
     {
         if (constraints.Count == 0 && types.Count == 0) return;
         if (value is not SynxValue.Obj o) return;
@@ -903,7 +1063,7 @@ public static partial class SynxEngine
                 && !(val is SynxValue.Str es
                      && (es.Value.StartsWith("CONSTRAINT_ERR:", StringComparison.Ordinal)
                          || es.Value.StartsWith("TYPE_ERR:", StringComparison.Ordinal)))
-                && ConstraintViolation(key, val, c) is { } err)
+                && ConstraintViolation(key, val, c, inSecret) is { } err)
             {
                 val = new SynxValue.Str(err);
                 o.Map[key] = val;
@@ -916,11 +1076,11 @@ public static partial class SynxEngine
             switch (val)
             {
                 case SynxValue.Obj:
-                    ValidateFields(val, constraints, types);
+                    ValidateFields(val, constraints, types, inSecret);
                     break;
                 case SynxValue.Arr arr:
                     foreach (var item in arr.Items)
-                        if (item is SynxValue.Obj) ValidateFields(item, constraints, types);
+                        if (item is SynxValue.Obj) ValidateFields(item, constraints, types, inSecret);
                     break;
             }
         }
@@ -949,11 +1109,11 @@ public static partial class SynxEngine
         _ => "null",
     };
 
-    private static void ValidateConstraints(Dictionary<string, SynxValue> map, string key, SynxConstraints c)
+    private static void ValidateConstraints(Dictionary<string, SynxValue> map, string key, SynxConstraints c, bool inSecret)
     {
         if (map.TryGetValue(key, out var v))
         {
-            if (ConstraintViolation(key, v, c) is { } err)
+            if (ConstraintViolation(key, v, c, inSecret) is { } err)
                 map[key] = new SynxValue.Str(err);
         }
         else if (c.Required)
@@ -963,7 +1123,7 @@ public static partial class SynxEngine
     }
 
     /// <summary>The error a value earns against its constraints, or null when it passes.</summary>
-    private static string? ConstraintViolation(string key, SynxValue val, SynxConstraints c)
+    private static string? ConstraintViolation(string key, SynxValue val, SynxConstraints c, bool inSecret)
     {
         // A key written without a value parses as an empty group; for `[required]` that is
         // the missing value, not a present object.
@@ -1021,10 +1181,13 @@ public static partial class SynxEngine
         };
         if (num is { } nn)
         {
+            // A number in a `:secret` group is not masked yet, and is not quoted; of a text
+            // only the length is ever told.
+            var shown = inSecret && val is SynxValue.Int or SynxValue.Float ? "[SECRET]" : SynxNum.Display(nn);
             if (c.Min is { } mn && nn < mn)
-                return $"CONSTRAINT_ERR: '{key}' value {SynxNum.Display(nn)} is below min {SynxNum.Display(mn)}";
+                return $"CONSTRAINT_ERR: '{key}' value {shown} is below min {SynxNum.Display(mn)}";
             if (c.Max is { } mx && nn > mx)
-                return $"CONSTRAINT_ERR: '{key}' value {SynxNum.Display(nn)} exceeds max {SynxNum.Display(mx)}";
+                return $"CONSTRAINT_ERR: '{key}' value {shown} exceeds max {SynxNum.Display(mx)}";
         }
 
         // Longer, invalid and backtracking-prone patterns are skipped silently.
@@ -1044,35 +1207,14 @@ public static partial class SynxEngine
         return n;
     }
 
-    [ThreadStatic]
-    private static Dictionary<string, Regex?>? t_patterns;
-
     /// <summary>
     /// Whether <paramref name="value"/> fails <c>[pattern:…]</c> (unanchored, like Rust <c>is_match</c>).
     /// Invalid and refused (ReDoS-shaped) patterns never reject, and neither does a pattern the
-    /// linear engine does not support (look-around, back-references).
-    /// perf: compiled patterns are cached per thread, at most 256.
-    /// safety: the backtracking engine with a one-second timeout answered "matches" when the
-    /// time ran out — <c>(.*)(.*)(.*)(.*)(.*)(.*)(.*)x</c> accepted a value synx-core rejects, two
-    /// seconds per field. <c>RegexOptions.NonBacktracking</c> runs in time linear in the value,
-    /// as the reference's engine does, so there is nothing to time out.
+    /// <c>regex</c> crate would not compile.
+    /// spec: the dialect and the size limit are that crate's (<see cref="SynxPattern"/>).
     /// </summary>
-    internal static bool PatternRejects(string pattern, string value)
-    {
-        var cache = t_patterns ??= new Dictionary<string, Regex?>(StringComparer.Ordinal);
-        if (!cache.TryGetValue(pattern, out var re))
-        {
-            if (cache.Count >= 256) cache.Clear();
-            re = null;
-            if (!HasNestedQuantifier(pattern))
-            {
-                try { re = new Regex(pattern, RegexOptions.NonBacktracking | RegexOptions.CultureInvariant); }
-                catch (Exception e) when (e is ArgumentException or NotSupportedException) { re = null; }
-            }
-            cache[pattern] = re;
-        }
-        return re != null && !re.IsMatch(value);
-    }
+    internal static bool PatternRejects(string pattern, string value) =>
+        !HasNestedQuantifier(pattern) && SynxPattern.Cached(pattern) is { } re && !re.IsMatch(value);
 
     /// <summary>
     /// Does the pattern repeat something that already repeats — the <c>(a+)+</c> shape behind
@@ -1178,6 +1320,54 @@ public static partial class SynxEngine
     }
 
     /// <summary>
+    /// Hide what an item <c>- db:secret</c> holds.
+    /// safety: every line under the dash belongs to the item, so in <c>- db:secret</c> /
+    /// <c>pass hunter2</c> the marker had nothing to hide — <c>db</c> is an empty group — and
+    /// <c>pass</c>, written as if it were in it, was printed. Each key of such an item is given
+    /// the marker itself, first in its chain.
+    /// </summary>
+    private static void SpreadItemSecrets(SynxValue root, Dictionary<string, Dictionary<string, SynxMeta>> metadata)
+    {
+        foreach (var (path, mm) in metadata)
+        {
+            if (!path.Contains(".#", StringComparison.Ordinal) || !mm.Values.Any(m => m.IsOnlySecret)) continue;
+            if (ObjectAt(root, path) is not { Count: > 0 } item) continue;
+            var (head, value) = item.First();
+            if (!mm.TryGetValue(head, out var opens) || !opens.IsOnlySecret) continue;
+            // A head without a value is an empty group, or with a type what that type makes
+            // of an empty text: `- db(object):secret` is "".
+            var empty = value is SynxValue.Obj { Map.Count: 0 } or SynxValue.Str { Value.Length: 0 }
+                || opens.TypeHint is { } hint && value.Equals(SynxParserCore.CastTyped("", hint));
+            if (!empty) continue;
+            foreach (var key in item.Keys.Skip(1))
+            {
+                if (!mm.TryGetValue(key, out var declared))
+                    mm[key] = declared = new SynxMeta();
+                if (!declared.IsSecret)
+                    declared.Markers.Insert(0, "secret");
+            }
+        }
+    }
+
+    /// <summary>The object a metadata path names, or null when the document has none there.</summary>
+    private static Dictionary<string, SynxValue>? ObjectAt(SynxValue root, string path)
+    {
+        var current = root;
+        foreach (var segment in SynxParserCore.MetaPathSegments(path))
+        {
+            if (current is SynxValue.Obj o && o.Map.TryGetValue(segment, out var next))
+                current = next;
+            else if (current is SynxValue.Arr a && segment.StartsWith('#')
+                     && int.TryParse(segment.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out var index)
+                     && index < a.Items.Count)
+                current = a.Items[index];
+            else
+                return null;
+        }
+        return (current as SynxValue.Obj)?.Map;
+    }
+
+    /// <summary>
     /// The <c>:secret</c> pre-pass: every value under <c>:secret</c> is masked before any
     /// resolution, and what the key held is kept in <paramref name="originals"/> for the
     /// key's own turn.
@@ -1197,7 +1387,7 @@ public static partial class SynxEngine
         {
             foreach (var (key, meta) in mm)
             {
-                if (!meta.Markers.Contains("secret")) continue;
+                if (!meta.IsSecret) continue;
                 if (!o.Map.TryGetValue(key, out var v) || v is SynxValue.Secret or SynxValue.Null) continue;
                 o.Map[key] = MaskSecretValue(CloneValue(v));
                 if (!originals.TryGetValue(path, out var here))
@@ -1232,6 +1422,12 @@ public static partial class SynxEngine
                 {
                     if (arr.Items[idx] is SynxValue.Obj)
                         MaskSecretLiterals(arr.Items[idx], metadata, ItemPath(path, idx), originals);
+                    // `- token:secret hunter2` with nothing under it is a text and has no
+                    // turn of its own: it stays masked.
+                    else if (arr.Items[idx] is SynxValue.Str
+                             && metadata.TryGetValue(ItemPath(path, idx), out var declared)
+                             && declared.Values.Any(m => m.IsSecret))
+                        arr.Items[idx] = MaskSecretValue(arr.Items[idx]);
                 }
                 break;
         }
@@ -1491,40 +1687,32 @@ public static partial class SynxEngine
         return lines;
     }
 
-    private static string? ReadLock(string lockPath, string key)
+    /// <summary>The lock files <c>:once</c> has touched in this top-level resolve.</summary>
+    [ThreadStatic]
+    private static Dictionary<string, SynxLockFile>? t_locks;
+
+    private static void CloseLocks()
     {
-        string content;
-        try { content = File.ReadAllText(lockPath); }
-        catch { return null; }
-        foreach (var line in RustLines(content))
-        {
-            if (line.StartsWith(key, StringComparison.Ordinal) && line.Length > key.Length && line[key.Length] == ' ')
-                return line[key.Length..].TrimStart();
-        }
-        return null;
+        if (t_locks == null) return;
+        foreach (var held in t_locks.Values) held.Dispose();
+        t_locks = null;
     }
 
-    private static void WriteLock(string lockPath, string key, string val)
+    /// <summary>The value <c>:once</c> gives <paramref name="key"/>: the one the lock file holds, else a new one.</summary>
+    private static string OnceValue(string lockPath, string key, string kind)
     {
-        string content;
-        try { content = File.ReadAllText(lockPath); }
-        catch { content = ""; }
-        var lines = RustLines(content);
-        var nl = key + " " + val;
-        var found = false;
-        for (var i = 0; i < lines.Count; i++)
-        {
-            if (lines[i].StartsWith(key, StringComparison.Ordinal) && lines[i].Length > key.Length && lines[i][key.Length] == ' ')
-            {
-                lines[i] = nl;
-                found = true;
-                break;
-            }
-        }
-        if (!found) lines.Add(nl);
-        try { File.WriteAllText(lockPath, string.Join("\n", lines) + "\n"); }
-        catch { /* as Rust: a lock that cannot be written is not an error */ }
+        var locks = t_locks ??= new(StringComparer.Ordinal);
+        if (!locks.TryGetValue(lockPath, out var held))
+            locks[lockPath] = held = SynxLockFile.Open(lockPath);
+        return held.Value(key) ?? held.Record(key, GenerateOnce(kind));
     }
+
+    private static string GenerateOnce(string kind) => kind switch
+    {
+        "timestamp" => DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture),
+        "random" => (NextU64() % uint.MaxValue).ToString(CultureInfo.InvariantCulture),
+        _ => GenerateUuid(),
+    };
 
     /// <summary>A value from file content by key path: JSON dot path, or a SYNX document's key path.</summary>
     private static SynxValue? ExtractFromContent(string content, string keyPath, string ext)
@@ -1638,9 +1826,12 @@ public static partial class SynxEngine
         bytes += used;
     }
 
-    /// <summary>Resolve <c>{key}</c>, <c>{key.nested}</c>, <c>{key:alias}</c>, <c>{key:include}</c> in a string.</summary>
-    private static string ResolveInterpolation(string tpl, SynxValue root,
-        Dictionary<string, SynxValue> localMap, Dictionary<string, SynxValue> includes)
+    /// <summary>
+    /// Resolve <c>{key}</c>, <c>{key.nested}</c>, <c>{key:alias}</c>, <c>{key:include}</c> in a
+    /// string; null when the text would pass <paramref name="cap"/> UTF-8 bytes.
+    /// </summary>
+    private static string? ResolveInterpolation(string tpl, SynxValue root,
+        Dictionary<string, SynxValue> localMap, Dictionary<string, SynxValue> includes, long cap)
     {
         var sb = new StringBuilder(tpl.Length);
         var bytes = 0;
@@ -1681,7 +1872,14 @@ public static partial class SynxEngine
                     if (refName != null)
                     {
                         if (resolved != null)
-                            AppendCapped(sb, ref bytes, ValueToString(resolved), MaxEngineScratchString - bytes);
+                        {
+                            var text = ValueToString(resolved);
+                            var room = MaxEngineScratchString - bytes;
+                            // Refused before the copy is made, not after.
+                            var whole = SynxNum.Utf8Len(text);
+                            if (whole <= room && bytes + whole > cap) return null;
+                            AppendCapped(sb, ref bytes, text, room);
+                        }
                         else
                         {
                             sb.Append('{');
@@ -1693,6 +1891,7 @@ public static partial class SynxEngine
                                 bytes++;
                             }
                         }
+                        if (bytes > cap) return null;
                         i = close + 1;
                         continue;
                     }
@@ -1712,7 +1911,7 @@ public static partial class SynxEngine
                 i++;
             }
         }
-        return sb.ToString();
+        return bytes > cap ? null : sb.ToString();
     }
 
     private static string PluralCategory(string lang, long n)
@@ -1787,9 +1986,24 @@ public static partial class SynxEngine
     /// the sequential form survives only when a special key with a numeric value is in play.
     /// </summary>
     private static string? SubstituteCalcVars(string expr, Dictionary<string, SynxValue> local, string selfKey,
-        Dictionary<string, SynxValue>? root, List<string> rootSpecial)
+        Dictionary<string, SynxValue>? root, List<string> rootSpecial,
+        Dictionary<Dictionary<string, SynxValue>, CalcKeys> cache)
     {
         var localIsRoot = ReferenceEquals(root, local);
+        var outer = localIsRoot ? null : root;
+
+        // perf: every special key is looked at for every expression below, which thousands of
+        // keys like `a-1` next to thousands of `:calc` lines made quadratic. When the
+        // expression has fewer places for a key than there are keys, the places are looked at.
+        var localKeys = CalcKeys.Of(cache, local);
+        var count = localKeys.Special.Count + (outer == null ? 0 : rootSpecial.Count);
+        if (count > 64)
+        {
+            var outerKeys = outer == null ? null : CalcKeys.Of(cache, outer);
+            var lengths = Math.Min(Math.Max(localKeys.Lengths.Length, outerKeys?.Lengths.Length ?? 0), expr.Length);
+            if ((long)expr.Length * (lengths + 1) * Math.Min(expr.Length / 2 + 1, 16) < count)
+                return SubstituteByPlace(expr, local, localKeys, selfKey, outer, outerKeys);
+        }
 
         var special = false;
         if (root != null)
@@ -1801,9 +2015,9 @@ public static partial class SynxEngine
         }
         if (!special && !localIsRoot)
         {
-            foreach (var (k, v) in local)
+            foreach (var k in localKeys.Special)
             {
-                if (k != selfKey && ValueAsNumber(v) != null && IsCalcSpecialKey(k)) { special = true; break; }
+                if (k != selfKey && local.TryGetValue(k, out var v) && ValueAsNumber(v) != null) { special = true; break; }
             }
         }
 
@@ -1820,6 +2034,8 @@ public static partial class SynxEngine
                     if (ValueAsNumber(rv) is not { } n) continue;
                     // An empty name matches everywhere: the expression only grows past the cap.
                     if (rk.Length == 0) return null;
+                    // perf: nearly no special key stands in a given expression.
+                    if (!resolved.Contains(rk, StringComparison.Ordinal)) continue;
                     resolved = ReplaceWord(resolved, rk, SynxNum.FormatNumber(n));
                     if (SynxNum.Utf8Len(resolved) > MaxCalcResolvedLen) return null;
                 }

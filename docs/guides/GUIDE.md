@@ -216,7 +216,7 @@ workers[type:int, min:1, max:32] 4
 database_url[required, type:string]:env DATABASE_URL
 ```
 
-Now `port` must be an integer between 1024 and 65535. `database_url` is read from the environment variable `DATABASE_URL`. Parsing fails with a clear error if any constraint is violated.
+Now `port` must be an integer between 1024 and 65535. `database_url` is read from the environment variable `DATABASE_URL`. A value that violates a constraint is replaced by a `CONSTRAINT_ERR: …` string; `synx validate` (and `strict: true` in JS/TS) reports it as an error.
 
 ---
 
@@ -250,29 +250,31 @@ dotnet add package APERTURESyndicate.Synx
 
 ```toml
 [dependencies]
-synx-core = "3.7"
+synx-core = "3.8"
 ```
 
 ### C++
 
-Header-only. Copy `synx/synx.hpp` into your project or use CMake FetchContent.
+Native C++17 library in [`parsers/cpp`](../../parsers/cpp/) — headers plus sources, built with CMake.
 
 ### Go
 
-```bash
-go get github.com/APERTURESyndicate/synx-format/go
-```
+Module in [`parsers/go`](../../parsers/go/) (`github.com/aperturesyndicate/synx`). Use it from a checkout with a `replace` directive in your `go.mod`.
 
 ### Swift
 
+Package in [`parsers/swift`](../../parsers/swift/); there is no manifest at the repository root, so depend on a checkout:
+
 ```swift
-.package(url: "https://github.com/APERTURESyndicate/synx-format", from: "3.7.0")
+.package(path: "../synx-format/parsers/swift")
 ```
 
 ### Kotlin / JVM
 
+Not on Maven Central. Publish locally from [`bindings/kotlin`](../../bindings/kotlin/) with `./gradlew publishToMavenLocal`, then:
+
 ```kotlin
-implementation("com.aperturesyndicate:synx-engine:3.7.0")
+implementation("com.aperturesyndicate:synx-kotlin:3.7.1")
 ```
 
 ### VS Code Extension
@@ -357,18 +359,15 @@ mixed
   - 42
   - hello
   - true
-  - ~
 ```
 
 Arrays can contain objects:
 
 ```synx
 users
-  -
-    name Alice
+  - name Alice
     role admin
-  -
-    name Bob
+  - name Bob
     role user
 ```
 
@@ -443,8 +442,8 @@ Three comment styles:
 # Hash comment (single line)
 // Slash comment (single line)
 
-### Block comment
-This is a multi-line comment.
+###
+This is a block comment.
 Everything between the ### markers is ignored.
 ###
 ```
@@ -453,15 +452,15 @@ Everything between the ### markers is ignored.
 
 ## Directives
 
-Directives are top-level lines that begin with `!` or `#!`. They control the document's mode and metadata. A directive must appear before any key-value lines.
+Directives are top-level lines that begin with `!` or `#!`. They control the document's mode and metadata. Put directives at the top of the file, before any key-value lines.
 
 | Directive | Description |
 |---|---|
 | `!active` | Enable markers, constraints, and validation |
 | `!lock` | Mark document as read-only (metadata flag) |
-| `!include` | Include another SYNX file at the document root level |
-| `!tool` | Reshape output as a tool-call envelope |
-| `!schema` | Export a JSON Schema Draft 2020-12 |
+| `!include` | Make another SYNX file's values available to `{…}` interpolation |
+| `!tool` | Tool-call document: `parse_tool` / `synx tool` reshape it |
+| `!schema` | With `!tool`, the document declares tools rather than calls one |
 | `!llm` | Annotate document for LLM consumption (metadata-only) |
 
 ### !active
@@ -479,13 +478,13 @@ app_name[required, type:string] MyApp
 What it enables:
 - **Markers** — `:env`, `:calc`, `:alias`, and all others
 - **Constraints** — `[type:int, required, min:0]` syntax
-- **Validation** — parsing fails with a structured error when a constraint is violated
+- **Validation** — a value that violates a constraint is replaced by a `CONSTRAINT_ERR: …` string; `synx validate` and `strict: true` report it as an error
 
 `!active` applies to the entire document. There is no per-block activation. If you need mixed static/active sections, use separate files with `:include`.
 
 Alternative hashbang form: `#!mode:active`
 
-> **Warning:** `!active` must be the first content line (after optional comments). Placing it elsewhere makes it a string value, not a directive.
+> **Tip:** Put `!active` at the top of the file, where a reader looks for it.
 
 ### !lock
 
@@ -502,25 +501,25 @@ Tooling that respects `!lock` should prevent edits, overrides, or patch operatio
 
 ### !include (directive)
 
-Includes another SYNX file and merges its contents at the root level. An optional alias assigns the included tree to a named key.
+Loads another SYNX file so that its values can be used in `{…}` interpolation in an `!active` document. It does **not** merge the file's keys into the output. An optional alias names the file.
 
 ```synx
-!include ./db.synx
-!include ./auth.synx auth_config
+!active
+!include ./db.synx db
 
-name MyApp
+database_url postgres://{host:db}:{port:db}/app
 ```
 
-- Path is relative to the current file's directory
+- `{key:alias}` reads `key` from the included file; `{key:include}` works when there is exactly one include
+- Path is relative to the base directory
 - Maximum include depth: 16
-- Circular includes produce an error
 - Path traversal (`..`) is blocked by path-jail security
 
 > **Tip:** `!include` is a directive (top-level). The `:include` marker does the same at value level: `db:include ./db.synx`.
 
 ### !tool
 
-Reshapes the output into a tool-call envelope. The first key becomes the tool name, its children become parameters.
+Marks a tool-call document. `parse_tool` (`Synx.parseTool`, `synx tool file.synx`) reshapes it into an envelope: the first key becomes the tool name, its children become parameters. A plain `parse` returns the tree as written.
 
 ```synx
 !tool
@@ -545,14 +544,20 @@ Output:
 
 ### !schema
 
-Causes the parser to emit a JSON Schema Draft 2020-12 object derived from the document's keys and constraints.
+Used together with `!tool`: the document declares tools instead of calling one, and `parse_tool` returns the definitions.
 
 ```synx
+!tool
 !schema
 
-name[required, type:string]
-port[type:int, min:1, max:65535]
+web_search
+  query string
+  lang string
 ```
+
+For JSON Schema generation see [JSON Schema](#json-schema).
+
+---
 
 ### !llm
 
@@ -644,7 +649,7 @@ Evaluate a mathematical expression using other key values.
 
 **Syntax:** `key:calc expression`
 
-Supports: `+`, `-`, `*`, `/`, `**`, `%`, `()`. Max expression length: 4096 characters.
+Supports: `+`, `-`, `*`, `/`, `%`, `()`. Max expression length: 4096 characters.
 
 ```synx
 !active
@@ -655,7 +660,7 @@ memory_mb:calc base_workers * 512
 half_mem:calc (base_workers * 512) / 2
 ```
 
-Expressions are evaluated after all other keys have been resolved. Forward references work. Circular references produce a parse error.
+Keys resolve in document order. A plain number may be referenced before it is written; a computed value (another `:calc`) only after it. An unresolvable expression becomes a `CALC_ERR: …` string.
 
 ---
 
@@ -694,7 +699,7 @@ db_password:secret s3cureP@ss!
 api_key:secret sk-abc123-xyz789
 ```
 
-> The `:secret` marker wraps the literal value. Use `.reveal()` in your code to access the real value.
+> The `:secret` marker wraps the literal value. In JS/TS use `.reveal()` to access the real value; in Rust match `Value::Secret`.
 
 ---
 
@@ -777,7 +782,7 @@ db:import ./config/db.synx
 cache:import ./config/cache.synx
 ```
 
-Max depth: 16 levels. Max file size: 10 MiB. Circular includes are detected.
+Max depth: 16 levels. Max file size: 10 MiB.
 
 ---
 
@@ -806,7 +811,7 @@ Split a string value into an array.
 
 **Syntax:** `key:split:DELIMITER value`
 
-Keywords: `space`, `comma`, `pipe`, `dot`, `slash`, `dash`, `newline`, `semi`, `tab`. Default: comma.
+Keywords: `space`, `pipe`, `dot`, `slash`, `dash`, `semi`, `tab`. Default: comma (no keyword needed).
 
 ```synx
 !active
@@ -814,14 +819,14 @@ Keywords: `space`, `comma`, `pipe`, `dot`, `slash`, `dash`, `newline`, `semi`, `
 colors:split red, green, blue
 # → ["red", "green", "blue"]
 
-hosts:split:comma db1.internal,db2.internal,db3.internal
+hosts:split db1.internal,db2.internal,db3.internal
 # → ["db1.internal", "db2.internal", "db3.internal"]
 
 words:split:space hello world foo bar
 # → ["hello", "world", "foo", "bar"]
 
 segments:split:slash /usr/local/bin
-# → ["", "usr", "local", "bin"]
+# → ["usr", "local", "bin"]
 ```
 
 ---
@@ -832,7 +837,7 @@ Join an array of child values into a single string.
 
 **Syntax:** `key:join:DELIMITER`
 
-Keywords: `slash`, `pipe`, `comma`, `space`, `dot`, `dash`, `newline`, `semi`, `tab`. Default: comma.
+Keywords: `slash`, `pipe`, `space`, `dot`, `dash`, `semi`, `tab`. Default: comma (no keyword needed).
 
 ```synx
 !active
@@ -977,7 +982,7 @@ Round a numeric value to N decimal places.
 !active
 
 price:round:2 19.999
-# → 19.99
+# → 20.0
 
 pi:round:4 3.14159265
 # → 3.1416
@@ -1012,28 +1017,20 @@ Supported patterns: `%.Nf` (float), `%d` (int), `%0Nd` (zero-padded). Max width/
 
 ### :map
 
-Map child values through a lookup table.
+Look a value up in a table written under the key.
 
-**Syntax:** `key:map:source_key`
+**Syntax:** `key:map:source_key`, followed by `- lookup result` items.
 
 ```synx
 !active
 
-status_labels
-  200 OK
-  404 Not Found
-  500 Internal Server Error
+status 404
 
-codes
-  - 200
-  - 404
-  - 500
-
-labels:map:status_labels
-  - 200
-  - 404
-  - 500
-# → ["OK", "Not Found", "Internal Server Error"]
+status_text:map:status
+  - 200 OK
+  - 404 Not Found
+  - 500 Internal Server Error
+# → "Not Found"
 ```
 
 No match returns `null`.
@@ -1055,7 +1052,7 @@ instance_id:once:uuid
 # → "550e8400-e29b-41d4-a716-446655440000" (same on every read)
 
 created_at:once:timestamp
-# → "2026-04-01T12:00:00Z" (frozen at first parse)
+# → Unix time as a string (frozen at first parse)
 ```
 
 The cached value is stored in a `.synx.lock` sidecar file. Re-parsing without cache produces a new value.
@@ -1093,7 +1090,7 @@ Read an external JSON or SYNX file at parse time and inject its content.
 ```synx
 !active
 
-# Read entire file
+# The whole file, as a string
 all_flags:watch ./flags.synx
 
 # Extract a specific key from a JSON file
@@ -1134,7 +1131,7 @@ Rate-limit access to a value.
 
 api_endpoint:spam:5:60 https://api.example.com/data
 # Allow max 5 accesses per 60 seconds.
-# On the 6th call: "SPAM_ERR: exceeded 5 calls per 60s"
+# On the 6th call: "SPAM_ERR: 'https://api.example.com/data' exceeded 5 calls per 60s"
 ```
 
 Window defaults to 1 second if omitted. The counter lives in process memory and resets on restart.
@@ -1143,16 +1140,19 @@ Window defaults to 1 second if omitted. The counter lives in process memory and 
 
 ### :prompt
 
-Attach an LLM prompt label to a key.
+Turn a subtree into a labelled, fenced SYNX block to paste into an LLM prompt.
 
-**Syntax:** `key:prompt:LABEL value`
+**Syntax:** `key:prompt:LABEL`, followed by the subtree.
 
 ```synx
-!llm
+!active
 
-system:prompt:system You are a helpful assistant. Answer concisely.
-context:prompt:user The user is building a Rust web service.
+memory:prompt:Core
+  name MyAgent
+  tone direct
 ```
+
+The value of `memory` is the string ``Core (SYNX):`` followed by the subtree in a ```` ```synx ```` fence.
 
 ---
 
@@ -1193,7 +1193,7 @@ Supported formats: MP3, WAV, OGG, FLAC.
 
 Inherit all fields from one or more parent objects (mixin-style merge). Child fields take priority.
 
-**Syntax:** `child:inherit parent1 parent2 ...`
+**Syntax:** `child:inherit parent` or, for several parents, `child:inherit:parent1:parent2`
 
 ```synx
 !active
@@ -1207,7 +1207,7 @@ production:inherit base
   host prod.example.com
   debug false
 
-staging:inherit base production
+staging:inherit:base:production
   host staging.example.com
 # staging gets: host staging.example.com, port 8080, debug false
 ```
@@ -1323,6 +1323,7 @@ Markers chain with the `:` separator. Each marker in the chain processes the res
 port:env:default:8080 PORT
 
 # Resolve base_rate, then multiply by 2
+base_rate 100
 total:ref:calc:*2 base_rate
 
 # Read env with constraint
@@ -1525,7 +1526,7 @@ SYNXL is implemented in **Rust** (`synx-core`), **TypeScript** (`@aperturesyndic
 
 ## Language Bindings
 
-SYNX has 12 official language bindings that all pass the same conformance test suite:
+SYNX is available from these languages, all reading the same format:
 
 | Language | Package | Key API |
 |---|---|---|
@@ -1535,10 +1536,12 @@ SYNX has 12 official language bindings that all pass the same conformance test s
 | **Python** | `synx-format` (PyPI) | `synx_native.parse()`, `stringify()`, `format()`, `diff()`, `compile()` |
 | **C#** | `APERTURESyndicate.Synx` (NuGet) | `SynxFormat.Parse()`, `ParseActive()`, `Deserialize<T>()`, `Serialize<T>()` |
 | **C** | `synx.h` + `libsynx_c` | `synx_parse()`, `synx_stringify()`, `synx_diff()`, `synx_compile()` |
-| **C++** | `synx/synx.hpp` (header-only) | `synx::parse()`, `synx::stringify()`, `synx::diff()` |
-| **Go** | `bindings/go` (cgo) | `synx.Parse()`, `synx.Stringify()`, `synx.Diff()` |
-| **Swift** | `bindings/swift` (SPM) | `SynxEngine.parse()`, `stringify()`, `diff()`, `compile()` |
-| **Kotlin/JVM** | `synx-engine` (JNA) | `SynxEngine.parse()`, `stringify()`, `diff()` |
+| **C++** | [`parsers/cpp`](../../parsers/cpp/) (native) | `synx::Synx::parse_root()`, `stringify()`, `diff()` |
+| **Go** | [`parsers/go`](../../parsers/go/) (native) | `synx.ParseRoot()`, `synx.Stringify()`, `synx.Diff()` |
+| **Swift** | [`parsers/swift`](../../parsers/swift/) (native) | `Synx.parse()`, `stringify()`, `diff()`, `compile()` |
+| **Java** | [`parsers/java`](../../parsers/java/) (native) | `Synx.parse()`, `stringify()`, `diff()`, `compile()` |
+| **Dart** | [`parsers/dart`](../../parsers/dart/) (native) | `parse()`, `stringify()` |
+| **Kotlin/JVM** | `synx-kotlin` (JNA) | `SynxEngine.parse()`, `stringify()`, `diff()` |
 | **WebAssembly** | `bindings/wasm` | `parse()`, `stringify()`, `format()`, `diff()`, `compile()` |
 | **Mojo** | `bindings/mojo` (CPython interop) | `parse_json()`, `stringify_json()`, `diff_json()` |
 
@@ -1557,12 +1560,11 @@ SYNX supports a compact binary encoding for fast parsing and smaller file sizes:
 synx compile config.synx
 # → config.synxb
 
-# Decompile back to text
+# Decompile back to text (stdout, or -o file)
 synx decompile config.synxb
-# → config.synx
 ```
 
-Binary SYNX is round-trip safe — compile then decompile produces identical output.
+Binary SYNX is round-trip safe: decompiling gives canonical SYNX text with the same data.
 
 ### Structural Diff
 
@@ -1572,7 +1574,7 @@ Compare two SYNX documents and get typed change operations:
 synx diff old.synx new.synx
 ```
 
-Returns JSON with `Added`, `Removed`, and `Modified` operations with dot-separated key paths.
+Returns JSON with `added`, `removed`, `changed` and `unchanged` top-level keys.
 
 ---
 
@@ -1580,14 +1582,18 @@ Returns JSON with `Added`, `Removed`, and `Modified` operations with dot-separat
 
 ### Generation
 
-Use `!schema` to export a JSON Schema Draft 2020-12 from your document:
+`synx schema` prints a JSON Schema Draft 2020-12 built from the `[constraints]` of an `!active` document:
 
 ```synx
-!schema
+!active
 
-name[required, type:string]
-port[type:int, min:1, max:65535]
-mode[enum:development|staging|production]
+name[required, type:string] api
+port[type:int, min:1, max:65535] 8080
+mode[enum:development|staging|production] development
+```
+
+```bash
+synx schema config.synx
 ```
 
 ### Validation
@@ -1626,7 +1632,7 @@ Supported editors: Neovim, Helix, Zed, Emacs, JetBrains, Sublime Text, Visual St
 
 Connect Claude Desktop (or any MCP client) to `synx-mcp`:
 
-6 tools: `validate`, `parse`, `format`, `read_path`, `write_path`, `apply_patch`.
+7 tools: `synx_validate_path`, `synx_validate_text`, `synx_parse_json`, `synx_format_text`, `synx_read_path`, `synx_write_path`, `synx_apply_patch`.
 
 ---
 
@@ -1711,6 +1717,8 @@ SYNX is designed to be **safe by default** — no code execution, no eval, no ne
 
 Input bounds: 16 MiB max file, 128 nesting levels, 1M array elements.
 
+The tables below were measured on 3.6 (April 2026). Later releases are considerably faster — see the speed tables for 3.8.0 and 3.8.1 in [CHANGELOG.md](../../CHANGELOG.md).
+
 ### Rust (criterion)
 
 | Benchmark | Time |
@@ -1729,7 +1737,7 @@ Input bounds: 16 MiB max file, 128 nesting levels, 1M array elements.
 
 SYNX parses **67× faster** than YAML in Python.
 
-**Fuzzing:** 7,177 regression test cases across 3 fuzz targets (parser, binary codec, formatter).
+**Fuzzing:** `cargo-fuzz` targets for the parser, binary codec, formatter and SYNXL reader.
 
 ---
 
@@ -1739,7 +1747,7 @@ SYNX parses **67× faster** than YAML in Python.
 YAML has many surprising edge cases: `NO` is boolean, `1:23` is a sexagesimal number, the Norway problem (`NO` as country code), multi-document streams, implicit type coercion. SYNX avoids all of these by design.
 
 **Can I use tabs?**  
-No. SYNX uses spaces only (2-space canonical indent). Tab characters are a parse error.
+Use spaces (2-space canonical indent). The parser does not reject tabs, but the editor diagnostics flag them.
 
 **Do I need quotes?**  
 Never. The value is everything after the first space. If you need an empty string, use `""`.

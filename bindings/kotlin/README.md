@@ -2,7 +2,7 @@
 
 # SYNX Kotlin/JVM (`synx-kotlin`)
 
-**Version:** 3.7.0 — **`SynxEngine`** wraps **`synx-c`** via [**JNA**](https://github.com/java-native-access/jna) (same Rust **`synx-core`** engine as Swift/Go). Not a pure-Kotlin grammar implementation.
+**Version:** 3.8.2 — **`SynxEngine`** wraps **`synx-c`** via [**JNA**](https://github.com/java-native-access/jna) (the Rust **`synx-core`** engine itself). Not a pure-Kotlin grammar implementation.
 
 **SYNXL (`.synxl`) is not available here.** The record-stream format ([`SYNXL-1-NORMATIVE.md`](../../docs/spec/SYNXL-1-NORMATIVE.md), new in 3.7.0) has no C ABI surface in `synx-c`, so `SynxEngine` cannot reach it. SYNX 3.7 itself — including the `|+` multiline opener — works as usual. For SYNXL, use the Rust core, the CLI (`synx synxl`), `@aperturesyndicate/synx-format`, or `synx_native` (Python).
 
@@ -45,7 +45,7 @@ Then:
 ```kotlin
 repositories { mavenLocal() }
 dependencies {
-    implementation("com.aperturesyndicate:synx-kotlin:3.6.0")
+    implementation("com.aperturesyndicate:synx-kotlin:3.8.2")
     implementation("net.java.dev.jna:jna:5.15.0")
 }
 ```
@@ -54,7 +54,7 @@ Or add the **`jar`** from `build/libs/` plus **`jna-5.15.0.jar`** to your classp
 
 ## API
 
-`SynxEngine` mirrors [`bindings/c-header/include/synx.h`](../../c-header/include/synx.h):
+`SynxEngine` mirrors [`bindings/c-header/include/synx.h`](../c-header/include/synx.h):
 
 | Kotlin | C |
 |--------|---|
@@ -78,4 +78,4 @@ Ship **`libsynx_c.so`** per ABI (or static `.a`) and set **`jna.library.path`** 
 
 ## Swift
 
-See [`../swift/README.md`](../swift/README.md) for the same engine via SwiftPM.
+Swift does not go through `synx-c`: it has a native parser, see [`parsers/swift`](../../parsers/swift/README.md).

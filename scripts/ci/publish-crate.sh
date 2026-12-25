@@ -11,6 +11,8 @@ crate="$1"
 version="$(cargo pkgid | sed 's/.*[#@]//')"
 
 if [ "${IS_DRY_RUN:-false}" = "true" ]; then
+  # safety: a dry run compiles the crate and uploads nothing: no token here.
+  unset CARGO_REGISTRY_TOKEN
   # A crate that depends on a sibling of this same release cannot be packaged
   # before that sibling is on the index: the dry run then checks what it can —
   # the file list of the package and a build against the sibling in the tree.
@@ -37,4 +39,6 @@ if printf '%s' "$published" | grep -q "\"num\":\"${version}\""; then
   exit 0
 fi
 
-cargo publish
+# safety: verification would run build scripts with the token in the environment;
+# the workflow has already built the crates without it.
+cargo publish --no-verify

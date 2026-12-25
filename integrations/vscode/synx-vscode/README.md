@@ -30,7 +30,7 @@ As of **April 2026**, **SYNX 3.6** is **frozen**: the normative definition is [`
 - **[docs/repository-layout.md](docs/repository-layout.md)** — full tree (parsers, integrations, bindings)  
 - **[parsers/README.md](parsers/README.md)** — parser implementations (Rust, TS, C#, C++, Go cgo, Swift, Kotlin/JVM, Mojo↔Python, tree-sitter)  
 - **[integrations/README.md](integrations/README.md)** — VS Code, Visual Studio, Sublime, Neovim, MCP, LSP  
-- **[docs/claude.md](docs/claude.md)** — Claude Desktop (MCP), Anthropic prompt helpers, tokenizer notes  
+- **[docs/anthropic/claude.md](docs/anthropic/claude.md)** — Claude Desktop (MCP), Anthropic prompt helpers, tokenizer notes  
 
 ---
 
@@ -61,7 +61,7 @@ This extension provides complete SYNX v3.6 language support for Visual Studio Co
 | Feature | Description |
 |---|---|
 | **Syntax Highlighting** | Keys, values, markers, constraints, comments, types, template placeholders, colors |
-| **IntelliSense** | Autocomplete for 28 markers, 7 constraints, type casts, template keys, alias keys |
+| **IntelliSense** | Autocomplete for 31 markers, 7 constraints, type casts, template keys, alias keys |
 | **Hover Info** | Documentation on markers, constraints, `!active`, key types and values |
 | **Diagnostics** | Real-time validation: tabs, indentation, duplicate keys, unknown markers, broken refs |
 | **Go to Definition** | Ctrl+Click on `:alias`, `:template {ref}`, `:calc` variable names, `:include` file paths |
@@ -85,6 +85,8 @@ This extension provides complete SYNX v3.6 language support for Visual Studio Co
 | **SYNX: Convert JSON → SYNX** | `Ctrl+Shift+P` → type | Parse `.json` → save `.synx` alongside it |
 | **SYNX: Freeze** | `Ctrl+Shift+P` → type | Resolve all markers → save `.static.synx` |
 | **SYNX: Preview** | `Ctrl+Shift+P` → type | Open live side panel with parsed JSON |
+
+Preview, Convert and Freeze run the same engine as the `@aperturesyndicate/synx-format` package, closed to your machine: `:env` sees no environment variables (defaults apply), `:include`, `:watch` and `!include` read no files, and `:once` writes nothing. Use the `synx` command line when you need them.
 
 All commands also available via **right-click context menu** on `.synx` and `.json` files.
 
@@ -150,7 +152,7 @@ Full editor matrix: [`crates/synx-lsp/README.md`](crates/synx-lsp/README.md).
 
 ## Claude & MCP
 
-Use **[`docs/claude.md`](docs/claude.md)** to connect **Claude Desktop** (or any MCP client) to **`integrations/mcp/synx-mcp`** — validate / parse / format `.synx` from the agent without guessing syntax.
+Use **[`docs/anthropic/claude.md`](docs/anthropic/claude.md)** to connect **Claude Desktop** (or any MCP client) to **`integrations/mcp/synx-mcp`** — validate / parse / format `.synx` from the agent without guessing syntax.
 
 ---
 

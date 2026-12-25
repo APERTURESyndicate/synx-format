@@ -387,41 +387,6 @@ func allowSpamAccess(bucket string, maxCalls, windowSec uint64) bool {
 
 func nowUnix() int64 { return time.Now().Unix() }
 
-// ─── :once lock file ────────────────────────────────────────────────────────
-
-func readLockValue(lockPath, key string) (string, bool) {
-	content, err := os.ReadFile(lockPath)
-	if err != nil || !utf8.Valid(content) {
-		return "", false
-	}
-	for _, line := range rustLines(string(content)) {
-		if rest, ok := strings.CutPrefix(line, key); ok && strings.HasPrefix(rest, " ") {
-			return strings.TrimLeftFunc(rest, isSpaceRune), true
-		}
-	}
-	return "", false
-}
-
-func writeLockValue(lockPath, key, value string) {
-	var lines []string
-	if content, err := os.ReadFile(lockPath); err == nil && utf8.Valid(content) {
-		lines = rustLines(string(content))
-	}
-	newLine := key + " " + value
-	found := false
-	for i, line := range lines {
-		if strings.HasPrefix(line, key) && strings.HasPrefix(line[len(key):], " ") {
-			lines[i] = newLine
-			found = true
-			break
-		}
-	}
-	if !found {
-		lines = append(lines, newLine)
-	}
-	_ = os.WriteFile(lockPath, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
-}
-
 // rustLines is Rust's `str::lines`: split on `\n`, drop one trailing `\r`
 // per line, no empty last line.
 func rustLines(s string) []string {
@@ -441,18 +406,23 @@ func rustLines(s string) []string {
 // jailPath keeps `file` inside `base`. It returns the path to read, or the
 // reason it was refused (the text of the reference's SECURITY errors).
 func jailPath(base, file string) (string, string) {
+	return jailPathShown(base, file, file)
+}
+
+// jailPathShown is jailPath quoting `shown` where an error names the path.
+func jailPathShown(base, file, shown string) (string, string) {
 	if file != "" && (file[0] == '/' || file[0] == '\\') {
-		return "", fmt.Sprintf("SECURITY: rooted paths are not allowed: '%s'", file)
+		return "", fmt.Sprintf("SECURITY: rooted paths are not allowed: '%s'", shown)
 	}
 	if filepath.IsAbs(file) {
-		return "", fmt.Sprintf("SECURITY: absolute paths are not allowed: '%s'", file)
+		return "", fmt.Sprintf("SECURITY: absolute paths are not allowed: '%s'", shown)
 	}
 	// safety: `NUL`, `con.txt` or `COM1` in any directory opens a device on
 	// Windows — `:include NUL` read it as an empty document, and a console or
 	// a serial port blocks the read. synx-core reaches the disk through a
 	// verbatim path, where these are ordinary missing files.
 	if runtime.GOOS == "windows" && hasDeviceName(file) {
-		return "", "file not found: " + file
+		return "", "file not found: " + shown
 	}
 	// A base that cannot be resolved refuses instead of jailing nothing.
 	if base == "" {
@@ -470,16 +440,16 @@ func jailPath(base, file string) (string, string) {
 		// directory named `a..b` is no traversal.
 		for _, seg := range strings.FieldsFunc(file, func(r rune) bool { return r == '/' || r == '\\' }) {
 			if seg == ".." {
-				return "", fmt.Sprintf("SECURITY: path traversal detected: '%s'", file)
+				return "", fmt.Sprintf("SECURITY: path traversal detected: '%s'", shown)
 			}
 		}
 		if !pathHasPrefix(full, baseCanon) {
-			return "", fmt.Sprintf("SECURITY: path escapes base directory: '%s'", file)
+			return "", fmt.Sprintf("SECURITY: path escapes base directory: '%s'", shown)
 		}
 		return full, ""
 	}
 	if !pathHasPrefix(fullCanon, baseCanon) {
-		return "", fmt.Sprintf("SECURITY: path escapes base directory: '%s'", file)
+		return "", fmt.Sprintf("SECURITY: path escapes base directory: '%s'", shown)
 	}
 	return fullCanon, ""
 }
@@ -640,7 +610,7 @@ func (r *resolver) loadIncludes(directives []IncludeDirective) *Object {
 		if errText != "" || checkFileSize(full) != "" {
 			continue
 		}
-		if included, errText := r.includeFile(full, full, inc.Path); errText == "" {
+		if included, errText := r.includeFile(full, full, inc.Path, r.opts.inSecret); errText == "" {
 			out.Set(inc.Alias, included)
 		}
 	}
@@ -667,22 +637,40 @@ func (r *resolver) loadPackages(directives []UseDirective) *Object {
 			continue
 		}
 		pkgDir := joinPath(pkgRoot, ud.Package)
+		if r.leavesBase(joinPath(pkgDir, "synx-pkg.synx")) {
+			continue
+		}
 		entry, ok := readManifestMain(pkgDir)
 		if !ok {
 			entry = joinPath(joinPath(pkgDir, "src"), "main.synx")
 		}
-		if !isRegularFile(entry) || checkFileSize(entry) != "" {
+		if !isRegularFile(entry) || checkFileSize(entry) != "" || r.leavesBase(entry) {
 			continue
 		}
 		opened, err := canonicalize(entry)
 		if err != nil {
 			opened = entry
 		}
-		if included, errText := r.includeFile(opened, entry, ud.Package); errText == "" {
+		if included, errText := r.includeFile(opened, entry, ud.Package, r.opts.inSecret); errText == "" {
 			out.Set(ud.Alias, included)
 		}
 	}
 	return out
+}
+
+// leavesBase reports a package file that exists and really lies outside the
+// base directory: a link put in `synx_packages` would have any file of the
+// user's read as a package. A host that names a packages path vouches for it.
+func (r *resolver) leavesBase(file string) bool {
+	if r.opts.PackagesPath != "" {
+		return false
+	}
+	real, err := canonicalize(file)
+	if err != nil {
+		return false
+	}
+	base, err := canonicalize(r.basePath())
+	return err != nil || !pathHasPrefix(real, base)
 }
 
 func readManifestMain(pkgDir string) (string, bool) {

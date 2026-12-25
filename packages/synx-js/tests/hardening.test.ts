@@ -3,6 +3,9 @@
  * `Object.prototype`, or build an unbounded string. Every case here failed
  * against 3.8.0.
  */
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import Synx, { SynxError } from '../src/index';
 import BrowserSynx from '../src/browser';
 
@@ -324,5 +327,65 @@ describe(':round follows synx-core', () => {
 describe('strict sees every error the engine leaves', () => {
   test('a type error', () => {
     expect(() => Synx.parse('!active\nport(int) 8080\nserver\n  port abc\n', { strict: true })).toThrow(SynxError);
+  });
+});
+
+describe('Synx.watch and a watcher that fails', () => {
+  test('the failure reaches the callback, not the process', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'synx-watch-'));
+    const emitter = Object.assign(new (require('events').EventEmitter)(), { close: () => {} });
+    const spy = jest.spyOn(require('fs'), 'watch').mockReturnValue(emitter as never);
+    try {
+      const file = path.join(dir, 'c.synx');
+      fs.writeFileSync(file, 'a 1\n');
+      const seen: string[] = [];
+      const handle = Synx.watch(file, (config, error) => seen.push(error ? error.message : JSON.stringify(config)));
+      emitter.emit('error', new Error('EPERM: operation not permitted, watch'));
+      handle.close();
+      expect(seen).toEqual(['{"a":1}', 'EPERM: operation not permitted, watch']);
+    } finally {
+      spy.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Synx.streamSynxlFile', () => {
+  test('nothing is opened until the first read, and the failure is thrown by it', async () => {
+    const open = jest.spyOn(require('fs'), 'createReadStream');
+    try {
+      const records = Synx.streamSynxlFile(path.join(os.tmpdir(), 'synx-no-such-dir', 'a.synxl'));
+      expect(open).not.toHaveBeenCalled();
+      await expect(records.next()).rejects.toThrow(/ENOENT/);
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  test('records come from the file, and leaving early closes it', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'synx-stream-'));
+    try {
+      const file = path.join(dir, 'a.synxl');
+      fs.writeFileSync(file, '!synxl 1\n!fields a\n' + '1\n'.repeat(100000));
+      for await (const record of Synx.streamSynxlFile(file)) {
+        expect(record.values).toEqual({ a: 1 });
+        break;
+      }
+      fs.rmSync(file);
+      expect(fs.existsSync(file)).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('a key that ends with `:` declares it again', () => {
+  test.each([
+    ['b:env\nb: z\n', 'z'],
+    ['b:calc\nb: 1+1\n', '1+1'],
+    ['b:alias y\nb: z\n', 'z'],
+    ['b[type:int]\nb: z\n', 'z'],
+  ])('%j', (text, expected) => {
+    expect(active(text, { env: { z: 'from env' } }).b).toBe(expected);
   });
 });

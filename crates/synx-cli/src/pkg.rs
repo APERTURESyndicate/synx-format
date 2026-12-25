@@ -72,8 +72,8 @@ impl Manifest {
             }
 
             // List items
-            if trimmed.starts_with("- ") {
-                let item = trimmed[2..].trim().to_string();
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                let item = item.trim().to_string();
                 match current_list {
                     Some("keywords") => keywords.push(item),
                     Some("files") => files.push(item),
@@ -265,6 +265,11 @@ impl LockFile {
     /// Write synx.lock to disk.
     pub fn write(&self, project_root: &Path) -> Result<(), String> {
         let lock_path = project_root.join(LOCK_FILE);
+        // safety: a repository can ship synx.lock as a link to any file of
+        // the person who installs; writing would replace that file.
+        if fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("{} is a link; refusing to write through it", lock_path.display()));
+        }
         let mut out = String::new();
         out.push_str("# synx.lock — auto-generated, commit to git\n");
         out.push_str("# DO NOT EDIT MANUALLY\n\n");
@@ -798,6 +803,16 @@ fn find_secret_literals(text: &str) -> Vec<String> {
     found
 }
 
+/// Whether a directory on the way to `rel` is a link. The path text being
+/// plain says nothing about where the directories in it point.
+fn passes_through_link(dir: &Path, rel: &Path) -> bool {
+    let mut at = dir.to_path_buf();
+    rel.parent().into_iter().flat_map(Path::components).any(|part| {
+        at.push(part);
+        fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink())
+    })
+}
+
 /// Builds `<name>-<version>.tar.gz` in `dir` from the manifest, the README,
 /// the `files` list (or `src/` when there is none) and the `main` entry.
 pub fn pack_report(dir: &Path) -> Result<PackReport, String> {
@@ -816,6 +831,12 @@ pub fn pack_report(dir: &Path) -> Result<PackReport, String> {
         for listed in &manifest.files {
             let rel = contained_rel_path(Path::new(listed)).map_err(|e| format!("files: {}", e))?;
             let path = dir.join(&rel);
+            // safety: `linked/config` under a link in a cloned project packed
+            // a file from anywhere on the publisher's disk.
+            if passes_through_link(dir, &rel) {
+                skipped.push((listed.clone(), "a link"));
+                continue;
+            }
             match fs::symlink_metadata(&path) {
                 Err(_) => skipped.push((listed.clone(), "not found")),
                 Ok(m) if is_real_dir(&m) => {
@@ -844,13 +865,14 @@ pub fn pack_report(dir: &Path) -> Result<PackReport, String> {
 
     let main_rel = contained_rel_path(Path::new(&manifest.main)).map_err(|e| format!("main: {}", e))?;
     let main_path = dir.join(&main_rel);
+    let is_main_linked = passes_through_link(dir, &main_rel);
 
     // Enforce source code presence: at least one non-binary source file required
     let source_exts = ["rs", "synx", "js", "ts", "py", "go", "kt", "swift", "c", "cpp", "h", "mojo"];
     let has_source = candidates.iter().any(|(path, _, _)| {
         path.extension()
             .and_then(|e| e.to_str())
-            .map_or(false, |ext| source_exts.contains(&ext))
+            .is_some_and(|ext| source_exts.contains(&ext))
     });
     if !has_source {
         return Err(
@@ -872,7 +894,13 @@ pub fn pack_report(dir: &Path) -> Result<PackReport, String> {
     let tarball_name = format!("{}-{}.tar.gz", manifest.short_name(), manifest.version);
     let tarball_path = dir.join(&tarball_name);
 
-    let tar_file = fs::File::create(&tarball_path)
+    // safety: `File::create` wrote through a link of the archive's name and
+    // emptied the file it pointed at.
+    let _ = fs::remove_file(&tarball_path);
+    let tar_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tarball_path)
         .map_err(|e| format!("cannot create {}: {}", tarball_path.display(), e))?;
     let enc = flate2::write::GzEncoder::new(tar_file, flate2::Compression::default());
     let mut tar_builder = tar::Builder::new(enc);
@@ -888,7 +916,7 @@ pub fn pack_report(dir: &Path) -> Result<PackReport, String> {
 
     // Include README if present
     let readme = dir.join("README.md");
-    if fs::symlink_metadata(&readme).map_or(false, |m| is_real_file(&m)) {
+    if fs::symlink_metadata(&readme).is_ok_and(|m| is_real_file(&m)) {
         packing.add(&mut tar_builder, &readme, "README.md".to_string())?;
     }
 
@@ -906,7 +934,7 @@ pub fn pack_report(dir: &Path) -> Result<PackReport, String> {
     }
 
     // Include main entry if it's not already covered by files list and not ignored
-    if fs::symlink_metadata(&main_path).map_or(false, |m| is_real_file(&m)) {
+    if !is_main_linked && fs::symlink_metadata(&main_path).is_ok_and(|m| is_real_file(&m)) {
         let name = archive_name(&main_rel);
         if !synxignore_matches(&name, &ignore_patterns) {
             packing.add(&mut tar_builder, &main_path, name)?;
@@ -961,16 +989,16 @@ impl Packing {
 pub fn print_pack_report(report: &PackReport) {
     eprintln!("packed {} file(s):", report.files.len());
     for file in &report.files {
-        eprintln!("  {} ({} bytes)", file.name, file.bytes);
+        eprintln!("  {} ({} bytes)", terminal_safe(&file.name), file.bytes);
     }
     for (path, why) in &report.skipped {
-        eprintln!("  left out: {} — {}", path, why);
+        eprintln!("  left out: {} — {}", terminal_safe(path), why);
     }
     for name in &report.listed_secret_files {
-        eprintln!("warning: {} looks like a credential file and is packed because `files` names it", name);
+        eprintln!("warning: {} looks like a credential file and is packed because `files` names it", terminal_safe(name));
     }
     for literal in &report.secret_literals {
-        eprintln!("warning: literal :secret value in {}", literal);
+        eprintln!("warning: literal :secret value in {}", terminal_safe(literal));
     }
 }
 
@@ -1072,7 +1100,7 @@ fn download_capped(agent: &ureq::Agent, url: &str, cap: u64) -> Result<Vec<u8>, 
         return Err(format!("download failed (HTTP {})", resp.status()));
     }
     let too_large = || format!("package too large (more than {} bytes)", cap);
-    if resp.body().content_length().map_or(false, |len| len > cap) {
+    if resp.body().content_length().is_some_and(|len| len > cap) {
         return Err(too_large());
     }
     let mut data = Vec::new();
@@ -1089,7 +1117,7 @@ fn download_capped(agent: &ureq::Agent, url: &str, cap: u64) -> Result<Vec<u8>, 
 
 fn decode_hex(hex: &str) -> Option<Vec<u8>> {
     let bytes = hex.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     bytes
@@ -1121,7 +1149,8 @@ fn verify_download(
     if !picked.integrity.is_empty() && picked.integrity != actual {
         return Err(format!(
             "integrity check failed: expected {}, got {}",
-            picked.integrity, actual
+            terminal_safe(&picked.integrity),
+            actual
         ));
     }
     if let Some(entry) = locked {
@@ -1366,7 +1395,7 @@ pub fn uninstall(project_root: &Path, package: &str) -> Result<(), String> {
 
     // Clean up empty scope directory
     if let Some(scope_dir) = pkg_dir.parent() {
-        if scope_dir.read_dir().map_or(false, |mut d| d.next().is_none()) {
+        if scope_dir.read_dir().is_ok_and(|mut d| d.next().is_none()) {
             let _ = fs::remove_dir(scope_dir);
         }
     }
@@ -1559,6 +1588,14 @@ pub fn search(query: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The error for a request the registry turned down.
+///
+/// safety: the body is the server's text; printed raw it could drive the
+/// terminal.
+fn refused(action: &str, status: u16, body: &str) -> String {
+    format!("{} failed (HTTP {}): {}", action, status, terminal_safe(body.trim_end()))
+}
+
 // ─── Yank ─────────────────────────────────────────────────
 
 /// Yank a published version (mark as unavailable without deleting).
@@ -1587,7 +1624,7 @@ pub fn yank(package: &str, version: &str) -> Result<(), String> {
         Ok(())
     } else {
         let body = resp.into_body().read_to_string().unwrap_or_default();
-        Err(format!("yank failed (HTTP {}): {}", status, body))
+        Err(refused("yank", status.as_u16(), &body))
     }
 }
 
@@ -1616,7 +1653,7 @@ pub fn unyank(package: &str, version: &str) -> Result<(), String> {
         Ok(())
     } else {
         let body = resp.into_body().read_to_string().unwrap_or_default();
-        Err(format!("unyank failed (HTTP {}): {}", status, body))
+        Err(refused("unyank", status.as_u16(), &body))
     }
 }
 
@@ -1663,7 +1700,7 @@ pub fn delete_package(package: &str) -> Result<(), String> {
         Ok(())
     } else {
         let body = resp.into_body().read_to_string().unwrap_or_default();
-        Err(format!("delete failed (HTTP {}): {}", status, body))
+        Err(refused("delete", status.as_u16(), &body))
     }
 }
 
@@ -1696,7 +1733,7 @@ pub fn restore_package(package: &str) -> Result<(), String> {
         Ok(())
     } else {
         let body = resp.into_body().read_to_string().unwrap_or_default();
-        Err(format!("restore failed (HTTP {}): {}", status, body))
+        Err(refused("restore", status.as_u16(), &body))
     }
 }
 
@@ -2056,7 +2093,7 @@ fn prompt_token() -> Result<(String, Option<String>), String> {
             let body = resp.into_body().read_to_string().unwrap_or_default();
             if let Ok(data) = serde_json::from_str::<serde_json::Value>(&body) {
                 if let Some(nick) = data["nickname"].as_str() {
-                    println!("Authenticated as {}", nick);
+                    println!("Authenticated as {}", terminal_safe(nick));
                     nickname = Some(nick.to_string());
                 }
             }
@@ -2167,7 +2204,7 @@ pub fn publish(dir: &Path, allow_secret_literals: bool) -> Result<(), String> {
         let body = resp.into_body().read_to_string().unwrap_or_default();
         if let Ok(data) = serde_json::from_str::<serde_json::Value>(&body) {
             if let Some(int) = data["integrity"].as_str() {
-                println!("integrity: {}", int);
+                println!("integrity: {}", terminal_safe(int));
             }
         }
         println!("Published {}@{} ✓", full_name, manifest.version);
@@ -2176,8 +2213,8 @@ pub fn publish(dir: &Path, allow_secret_literals: bool) -> Result<(), String> {
         }
         Ok(())
     } else {
-        let err_body = resp.into_body().read_to_string().unwrap_or_default();
-        Err(format!("publish failed (HTTP {}): {}", status, err_body))
+        let body = resp.into_body().read_to_string().unwrap_or_default();
+        Err(refused("publish", status.as_u16(), &body))
     }
 }
 
@@ -2249,10 +2286,10 @@ pub fn login() -> Result<(), String> {
     if answer.is_empty() || answer == "y" || answer == "yes" {
         save_token(&token, &nickname)?;
         let path = credentials_path();
-        println!("Logged in as {} ✓", nickname);
+        println!("Logged in as {} ✓", terminal_safe(&nickname));
         println!("Token saved to {}", path.display());
     } else {
-        println!("Logged in as {} (token not saved)", nickname);
+        println!("Logged in as {} (token not saved)", terminal_safe(&nickname));
     }
 
     Ok(())
@@ -2278,19 +2315,19 @@ pub fn whoami() -> Result<(), String> {
                     let body = resp.into_body().read_to_string().unwrap_or_default();
                     if let Ok(data) = serde_json::from_str::<serde_json::Value>(&body) {
                         if let Some(user) = data["nickname"].as_str() {
-                            println!("{}", user);
+                            println!("{}", terminal_safe(user));
                             return Ok(());
                         }
                     }
                     // Fallback to local nickname
                     match read_nickname() {
-                        Some(nick) => println!("{}", nick),
+                        Some(nick) => println!("{}", terminal_safe(&nick)),
                         None => println!("(authenticated, nickname unavailable)"),
                     }
                 }
                 _ => {
                     match read_nickname() {
-                        Some(nick) => println!("{} (offline)", nick),
+                        Some(nick) => println!("{} (offline)", terminal_safe(&nick)),
                         None => println!("(token saved, registry unavailable)"),
                     }
                 }
@@ -2309,7 +2346,7 @@ pub fn account_info() -> Result<(), String> {
         Some(token) => {
             let nickname = read_nickname().unwrap_or_else(|| "(unknown)".to_string());
             let registry = registry_url();
-            println!("nickname: {}", nickname);
+            println!("nickname: {}", terminal_safe(&nickname));
             println!("registry: {}", registry);
 
             let url = format!("{}/auth/whoami", registry);
@@ -2321,7 +2358,7 @@ pub fn account_info() -> Result<(), String> {
                     let body = resp.into_body().read_to_string().unwrap_or_default();
                     if let Ok(data) = serde_json::from_str::<serde_json::Value>(&body) {
                         if let Some(plan) = data["plan"].as_str() {
-                            println!("plan: {}", plan);
+                            println!("plan: {}", terminal_safe(plan));
                         }
                     }
                     println!("status: authenticated ✓");

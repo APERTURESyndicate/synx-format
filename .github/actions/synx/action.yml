@@ -20,43 +20,64 @@ runs:
   using: "composite"
   steps:
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: '1.93.1'
 
+    # Inputs reach the scripts as environment variables: a `${{ }}` inside `run:`
+    # is pasted into the script before bash reads it, so a value taken from a
+    # pull request would run as code.
     - name: Install synx CLI
       shell: bash
+      env:
+        SYNX_VERSION: ${{ inputs.version }}
       run: |
-        if [ "${{ inputs.version }}" = "latest" ]; then
+        if [ "$SYNX_VERSION" = "latest" ]; then
           cargo install synx-cli --locked
+        elif [[ "$SYNX_VERSION" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
+          cargo install "synx-cli@$SYNX_VERSION" --locked
         else
-          cargo install synx-cli@${{ inputs.version }} --locked
+          echo "::error::'version' must be 'latest' or a version number"
+          exit 1
         fi
 
     - name: Validate .synx files
       shell: bash
+      env:
+        SYNX_FILES: ${{ inputs.files }}
+        SYNX_STRICT: ${{ inputs.strict }}
       run: |
         set -e
-        STRICT_FLAG=""
-        if [ "${{ inputs.strict }}" = "true" ]; then
-          STRICT_FLAG="--strict"
+        STRICT_FLAG=()
+        if [ "$SYNX_STRICT" = "true" ]; then
+          STRICT_FLAG=(--strict)
         fi
 
-        FILES=$(find . -name '*.synx' -path '${{ inputs.files }}' 2>/dev/null || \
-                find . -name '*.synx' 2>/dev/null)
+        # find prints paths as ./dir/file, so the pattern has to start the same way.
+        PATTERN="$SYNX_FILES"
+        case "$PATTERN" in
+          ./* | \**) ;;
+          *) PATTERN="./$PATTERN" ;;
+        esac
 
-        if [ -z "$FILES" ]; then
-          echo "No .synx files found matching '${{ inputs.files }}'"
-          exit 0
-        fi
+        # `dir/**/x` also means `dir/x`, which find's -path does not read into it.
+        DIRECT="${PATTERN//\/\*\*\//\/}"
 
         FAILED=0
         PASSED=0
-        for f in $FILES; do
-          if synx validate "$f" $STRICT_FLAG; then
+        # NUL-separated: a file name with a space or a glob character stays one name.
+        while IFS= read -r -d '' f; do
+          if synx validate "$f" "${STRICT_FLAG[@]}"; then
             PASSED=$((PASSED + 1))
           else
             FAILED=$((FAILED + 1))
           fi
-        done
+        done < <(find . -type f -name '*.synx' \( -path "$PATTERN" -o -path "$DIRECT" \) -print0)
+
+        if [ $((PASSED + FAILED)) -eq 0 ]; then
+          echo "No .synx files found matching '$SYNX_FILES'"
+          exit 0
+        fi
 
         echo ""
         echo "Results: $PASSED passed, $FAILED failed"

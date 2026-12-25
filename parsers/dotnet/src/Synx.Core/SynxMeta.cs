@@ -19,6 +19,41 @@ public sealed class SynxMeta
     public List<string> Args { get; set; } = [];
     public string? TypeHint { get; set; }
     public SynxConstraints? Constraints { get; set; }
+
+    /// <summary>Every text of the declaration, as it goes on the key's line.</summary>
+    internal IEnumerable<string> Texts()
+    {
+        var single = new[] { TypeHint, Constraints?.TypeName, Constraints?.Pattern }.OfType<string>();
+        return Markers.Concat(Args).Concat(Constraints?.EnumValues ?? []).Concat(single);
+    }
+
+    /// <summary>Whether the key asks for its value to be hidden.</summary>
+    internal bool IsSecret
+    {
+        get
+        {
+            foreach (var m in Markers)
+                if (NamesSecret(m)) return true;
+            return false;
+        }
+    }
+
+    /// <summary><c>:secret</c> and nothing else, a misplaced <c>[…]</c> aside: the chain gives the key no value of its own.</summary>
+    internal bool IsOnlySecret => Markers.Count switch
+    {
+        0 => false,
+        1 => NamesSecret(Markers[0]),
+        // The segments after `secret[enum` are pieces of the brackets.
+        _ => Markers[0] != "secret" && NamesSecret(Markers[0]),
+    };
+
+    /// <summary>
+    /// Whether a marker of a chain is <c>:secret</c>.
+    /// safety: a chain runs to the first space, so in <c>key:secret[required] v</c> it is
+    /// <c>secret[required]</c> — a marker nothing knows — and the value was printed.
+    /// </summary>
+    internal static bool NamesSecret(string marker) =>
+        marker.StartsWith("secret", StringComparison.Ordinal) && (marker.Length == 6 || marker[6] is '[' or '(');
 }
 
 /// <summary>Options for <see cref="SynxEngine.Resolve"/> (env, paths, locale, WASM).</summary>

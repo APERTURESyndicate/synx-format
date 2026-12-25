@@ -1,5 +1,7 @@
 package synx
 
+import "strings"
+
 // Mode is the file-level parser mode.
 type Mode uint8
 
@@ -53,6 +55,32 @@ func (m Meta) HasMarker(name string) bool {
 		}
 	}
 	return false
+}
+
+// isSecret reports whether the key asks for its value to be hidden.
+func (m Meta) isSecret() bool {
+	for _, x := range m.Markers {
+		if namesSecret(x) {
+			return true
+		}
+	}
+	return false
+}
+
+// isOnlySecret: `:secret` and nothing else, a misplaced `[…]` aside, so the
+// chain gives the key no value of its own.
+func (m Meta) isOnlySecret() bool {
+	// The segments after `secret[enum` are pieces of the brackets.
+	return len(m.Markers) > 0 && namesSecret(m.Markers[0]) && (len(m.Markers) == 1 || m.Markers[0] != "secret")
+}
+
+// namesSecret reports whether a marker of a chain is `:secret`.
+//
+// safety: a chain runs to the first space, so in `key:secret[required] v` the
+// marker is `secret[required]`; nothing knew it, and the value was printed.
+func namesSecret(marker string) bool {
+	rest, ok := strings.CutPrefix(marker, "secret")
+	return ok && (rest == "" || rest[0] == '[' || rest[0] == '(')
 }
 
 // MarkerIndex returns the index of `name` in the chain, or -1.
@@ -111,6 +139,24 @@ func (m *MetaMap) Len() int {
 		return 0
 	}
 	return len(m.keys)
+}
+
+func (m *MetaMap) hasSecret() bool {
+	for _, meta := range m.items {
+		if meta.isSecret() {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *MetaMap) hasOnlySecret() bool {
+	for _, meta := range m.items {
+		if meta.isOnlySecret() {
+			return true
+		}
+	}
+	return false
 }
 
 // Clone copies the map; the declarations themselves are shared values.

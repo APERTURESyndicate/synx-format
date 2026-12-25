@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,7 +39,7 @@ func (r *resolver) validateConstraints(obj *Object, key string, c *Constraints) 
 		}
 		return
 	}
-	if msg, bad := constraintViolation(key, obj.pairs[i].Value, c); bad {
+	if msg, bad := constraintViolation(key, obj.pairs[i].Value, c, r.inSecret); bad {
 		obj.pairs[i].Value = String(msg)
 		r.report(msg)
 	}
@@ -48,7 +47,8 @@ func (r *resolver) validateConstraints(obj *Object, key string, c *Constraints) 
 
 // constraintViolation is the error a value earns against its constraints;
 // the first failing check wins.
-func constraintViolation(key string, val Value, c *Constraints) (string, bool) {
+// `inSecret` says the value lies under `:secret` and is not masked yet.
+func constraintViolation(key string, val Value, c *Constraints, inSecret bool) (string, bool) {
 	if c.Required {
 		empty := false
 		switch x := val.(type) {
@@ -145,11 +145,16 @@ func constraintViolation(key string, val Value, c *Constraints) (string, bool) {
 		}
 	}
 	if hasNum {
+		// why: of a text only the length is ever told.
+		shown := rustFloatDisplay(num)
+		if _, isText := val.(StringValue); inSecret && !isText {
+			shown = secretMask
+		}
 		if c.Min != nil && num < *c.Min {
-			return fmt.Sprintf("CONSTRAINT_ERR: '%s' value %s is below min %s", key, rustFloatDisplay(num), rustFloatDisplay(*c.Min)), true
+			return fmt.Sprintf("CONSTRAINT_ERR: '%s' value %s is below min %s", key, shown, rustFloatDisplay(*c.Min)), true
 		}
 		if c.Max != nil && num > *c.Max {
-			return fmt.Sprintf("CONSTRAINT_ERR: '%s' value %s exceeds max %s", key, rustFloatDisplay(num), rustFloatDisplay(*c.Max)), true
+			return fmt.Sprintf("CONSTRAINT_ERR: '%s' value %s exceeds max %s", key, shown, rustFloatDisplay(*c.Max)), true
 		}
 	}
 
@@ -166,35 +171,51 @@ func enumError(key string, c *Constraints) string {
 	return "CONSTRAINT_ERR: '" + key + "' must be one of [" + strings.Join(c.EnumValues, "|") + "]"
 }
 
+// maxCachedInstructions bounds the programs the cache holds: one pattern may
+// compile to some hundred thousand instructions.
+const maxCachedInstructions = 1 << 20
+
 var (
-	patternMu    sync.Mutex
-	patternCache = map[string]*regexp.Regexp{}
+	patternMu           sync.Mutex
+	patternCache        = map[string]*linearPattern{}
+	patternInstructions int
 )
 
-// patternRejects reports whether `s` fails `[pattern:…]`. Compiled patterns
-// are cached (bounded), so a pattern declared on a field name is compiled
-// once, not once per value checked against it.
+// patternRejects reports whether `s` fails `[pattern:…]`.
 func patternRejects(pat, s string) bool {
+	p := compiledPattern(pat)
+	return p != nil && !p.matches(s)
+}
+
+// compiledPattern is the program of a pattern, nil for one that is not checked.
+// Compiled patterns are cached, so a pattern declared on a field name is
+// compiled once, not once per value checked against it.
+func compiledPattern(pat string) *linearPattern {
 	patternMu.Lock()
-	re, ok := patternCache[pat]
-	if !ok {
-		if len(patternCache) >= maxCachedPatterns {
-			patternCache = map[string]*regexp.Regexp{}
-		}
-		if !hasNestedQuantifier(pat) {
-			if compiled, err := regexp.Compile(pat); err == nil {
-				re = compiled
-			}
-		}
-		patternCache[pat] = re
+	defer patternMu.Unlock()
+	p, ok := patternCache[pat]
+	if ok {
+		return p
 	}
-	patternMu.Unlock()
-	return re != nil && !re.MatchString(s)
+	if !hasNestedQuantifier(pat) {
+		p = compileLinearPattern(pat)
+	}
+	size := 1
+	if p != nil {
+		size = len(p.prog)
+	}
+	if len(patternCache) >= maxCachedPatterns || patternInstructions+size > maxCachedInstructions {
+		patternCache = map[string]*linearPattern{}
+		patternInstructions = 0
+	}
+	patternCache[pat] = p
+	patternInstructions += size
+	return p
 }
 
 // hasNestedQuantifier reports a quantified group whose body also contains a
-// quantifier (`(a+)+`), the shape behind exponential backtracking. RE2 is
-// linear, but the reference refuses the pattern everywhere so every port
+// quantifier (`(a+)+`), the shape behind exponential backtracking. The matcher
+// is linear, but the reference refuses the pattern everywhere so every port
 // projects the same document. Mirrors `has_nested_quantifier` in engine.rs.
 func hasNestedQuantifier(pattern string) bool {
 	chars := []rune(pattern)
@@ -368,7 +389,7 @@ func (r *resolver) validateFields(v Value, cons map[string]*Constraints, types m
 		key := obj.V.pairs[i].Key
 		val := obj.V.pairs[i].Value
 		if c, ok := cons[key]; ok && !isFieldError(val) {
-			if msg, bad := constraintViolation(key, val, c); bad {
+			if msg, bad := constraintViolation(key, val, c, r.opts.inSecret); bad {
 				val = String(msg)
 				obj.V.pairs[i].Value = val
 				r.report(msg)

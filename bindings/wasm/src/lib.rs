@@ -3,7 +3,36 @@
 //! Also provides parse_object for direct JsValue output via serde_wasm_bindgen.
 
 use wasm_bindgen::prelude::*;
-use synx_core::{self, Mode, Options};
+use serde::ser::{Serialize, Serializer};
+use synx_core::{self, Mode, Options, Value};
+
+/// Largest integer a JS number holds exactly (2^53 - 1).
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+/// A tree as it is handed to JS: an integer a `number` holds exactly goes as
+/// one, a larger one stays an integer and becomes a `bigint`.
+struct JsTree<'a>(&'a Value);
+
+impl Serialize for JsTree<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Int(n) if n.unsigned_abs() <= MAX_SAFE_INTEGER => serializer.serialize_f64(*n as f64),
+            Value::Array(items) => serializer.collect_seq(items.iter().map(JsTree)),
+            Value::Object(map) => serializer.collect_map(map.iter().map(|(key, value)| (key, JsTree(value)))),
+            other => other.serialize(serializer),
+        }
+    }
+}
+
+/// `value` as a plain JS value.
+///
+/// why: the default serializer made every object a `Map`, so `result.name` was
+/// `undefined`, and one integer beyond 2^53 turned the whole document into
+/// `null`.
+fn to_js(value: &Value) -> JsValue {
+    let serializer = serde_wasm_bindgen::Serializer::json_compatible().serialize_large_number_types_as_bigints(true);
+    JsTree(value).serialize(&serializer).unwrap_or(JsValue::NULL)
+}
 
 /// Parse a SYNX string and return a JSON string.
 #[wasm_bindgen]
@@ -16,7 +45,7 @@ pub fn parse(text: &str) -> String {
 #[wasm_bindgen]
 pub fn parse_object(text: &str) -> JsValue {
     let result = synx_core::parse(text);
-    serde_wasm_bindgen::to_value(&result.root).unwrap_or(JsValue::NULL)
+    to_js(&result.root)
 }
 
 /// Parse a SYNX string with engine resolution and return a JSON string.
@@ -37,7 +66,7 @@ pub fn parse_active_object(text: &str) -> JsValue {
     if result.mode == Mode::Active {
         synx_core::resolve(&mut result, &Options::default());
     }
-    serde_wasm_bindgen::to_value(&result.root).unwrap_or(JsValue::NULL)
+    to_js(&result.root)
 }
 
 /// Parse a `!tool` SYNX string and return a JSON string.
@@ -61,7 +90,7 @@ pub fn parse_tool_object(text: &str) -> JsValue {
         synx_core::resolve(&mut result, &Options::default());
     }
     let shaped = synx_core::reshape_tool_output(&result.root, result.schema);
-    serde_wasm_bindgen::to_value(&shaped).unwrap_or(JsValue::NULL)
+    to_js(&shaped)
 }
 
 /// Convert a JSON string (representing a SYNX data structure) back to SYNX format.
@@ -71,6 +100,19 @@ pub fn stringify(json: &str) -> String {
         Ok(val) => synx_core::Synx::stringify(&val),
         Err(_) => String::new(),
     }
+}
+
+// why: `JsError` cannot be built outside wasm, so the native test stops here.
+fn from_json(json: &str) -> Result<String, String> {
+    let val = serde_json::from_str::<synx_core::Value>(json).map_err(|e| e.to_string())?;
+    Ok(synx_core::Synx::stringify(&val))
+}
+
+/// Like `stringify`, but throws an `Error` on invalid JSON instead of
+/// returning `""`, which is also what an empty object gives.
+#[wasm_bindgen]
+pub fn stringify_strict(json: &str) -> Result<String, JsError> {
+    from_json(json).map_err(|e| JsError::new(&e))
 }
 
 /// Reformat a SYNX string into canonical form (sorted keys, normalized indentation).
@@ -116,7 +158,7 @@ pub fn diff_object(text_a: &str, text_b: &str) -> JsValue {
     let map_b = synx_core::Synx::parse(text_b);
     let result = synx_core::Synx::diff(&map_a, &map_b);
     let val = synx_core::diff_to_value(&result);
-    serde_wasm_bindgen::to_value(&val).unwrap_or(JsValue::NULL)
+    to_js(&val)
 }
 
 #[cfg(test)]
@@ -130,6 +172,22 @@ mod tests {
 
         let active = parse_active("!active\nname John\n");
         assert!(active.contains("\"name\":\"John\""));
+    }
+
+    #[test]
+    fn integers_beyond_two_to_the_53_stay_integers() {
+        let tree = synx_core::parse("small 5\nbig 9007199254740993\nlist\n  - -7\n").root;
+        let shown = serde_json::to_string(&JsTree(&tree)).unwrap();
+        for part in [r#""small":5.0"#, r#""big":9007199254740993"#, r#""list":[-7.0]"#] {
+            assert!(shown.contains(part), "{}", shown);
+        }
+    }
+
+    #[test]
+    fn invalid_json_is_an_error_and_an_empty_object_is_not() {
+        assert!(from_json("{oops").is_err());
+        assert_eq!(from_json("{}").unwrap(), "");
+        assert_eq!(stringify("{oops"), "");
     }
 
     #[test]

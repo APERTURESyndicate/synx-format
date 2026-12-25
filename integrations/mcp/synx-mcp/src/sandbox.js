@@ -239,98 +239,278 @@ export function applyReplacementsOnce(original, replacements) {
   return s;
 }
 
-/** Markers whose key holds a reference (a variable name, a path), not the secret itself. */
-const SECRET_SOURCE_MARKERS = new Set([
-  'env', 'include', 'import', 'watch', 'ref', 'alias', 'calc', 'map', 'i18n', 'default', 'fallback',
-  'once', 'split', 'join', 'format', 'replace', 'random', 'template', 'inherit', 'prompt',
-]);
+/**
+ * Markers under which the value is a name or a path, never the secret itself.
+ * Every other marker (`default`, `split`, `template`, `calc`, …) can turn
+ * literal text into the value, so that text stays hidden.
+ */
+const SECRET_SOURCE_MARKERS = new Set(['env', 'ref', 'alias', 'include', 'import', 'watch', 'inherit']);
+
+/** A literal written inside the head itself: `:env:default:dev`, `:replace:a:b`. */
+const HEAD_LITERAL = /:(?:default|fallback|replace):(?=.)/;
 
 export const SECRET_MASK = '[SECRET]';
 
 /**
- * A key line as `{ indent, head, gap, value }`; the head ends at the first
- * whitespace outside `[...]` and `(...)`. Null for a line that is not a key.
+ * A key line as `{ lead, head, chain, value }`, split the way `parse_line` of
+ * synx-core does: key, `(type)`, `[constraints]`, `:markers` up to a space or a
+ * tab, then the value. Null for a line that is not a key.
  */
-function splitKeyLine(line) {
-  const indent = line.length - line.trimStart().length;
+function splitKeyLine(line, indent) {
   let body = line.slice(indent);
   let lead = '';
   if (body.startsWith('- ')) {
     lead = '- ';
     body = body.slice(2);
   }
-  if (!body || body.startsWith('#') || body.startsWith('//') || body.startsWith('!')) return null;
-  let depth = 0;
-  let end = body.length;
-  for (let i = 0; i < body.length; i++) {
-    const c = body[i];
-    if (c === '[' || c === '(') depth++;
-    else if ((c === ']' || c === ')') && depth > 0) depth--;
-    else if ((c === ' ' || c === '\t') && depth === 0) {
-      end = i;
-      break;
-    }
+  if (!body || body.startsWith('#') || body.startsWith('//')) return null;
+  let pos = 0;
+  const skipTo = (stops) => {
+    while (pos < body.length && !stops.includes(body[pos])) pos++;
+  };
+  skipTo(' \t[:(');
+  if (body[pos] === '(') {
+    const close = body.indexOf(')', pos + 1);
+    pos = close < 0 ? pos + 1 : close + 1;
   }
-  const head = body.slice(0, end);
-  const rest = body.slice(end);
-  const gap = rest.slice(0, rest.length - rest.trimStart().length);
-  return { indent, lead, head, gap, value: rest.slice(gap.length) };
+  if (body[pos] === '[') {
+    let depth = 1;
+    let at = pos + 1;
+    for (; at < body.length; at++) {
+      if (body[at] === '[') depth++;
+      else if (body[at] === ']' && --depth === 0) break;
+    }
+    if (depth) at = body.indexOf(']', pos + 1);
+    pos = at < 0 || at >= body.length ? body.length : at + 1;
+  }
+  let chain = '';
+  if (body[pos] === ':') {
+    const from = pos;
+    skipTo(' \t');
+    chain = body.slice(from, pos);
+  }
+  const head = body.slice(0, pos);
+  while (body[pos] === ' ' || body[pos] === '\t') pos++;
+  return { lead, head, chain, value: body.slice(pos) };
 }
 
-function isLiteralSecretHead(head) {
-  // Drop `[constraints]` and `(type)`: a colon inside them is not a marker.
-  const bare = head.replace(/\[[^\]]*\]/g, '').replace(/\([^)]*\)/g, '');
-  const markers = bare.split(':').slice(1);
-  return markers.includes('secret') && !markers.some((m) => SECRET_SOURCE_MARKERS.has(m));
+/** Whether every `[` and `(` of a head is closed, so its end can be trusted. */
+function isBalanced(head) {
+  const open = [];
+  for (const c of head) {
+    if (c === '[' || c === '(') open.push(c);
+    else if (c === ']' && open.pop() !== '[') return false;
+    else if (c === ')' && open.pop() !== '(') return false;
+  }
+  return open.length === 0;
 }
+
+const DIRECTIVE = /^!(?:active|lock|tool|schema|llm|include|use)\b/;
+
+/** Indentation as synx-core counts it (Unicode White_Space; a BOM is text). */
+const INDENT = /^\p{White_Space}*/u;
+
+/** Whether a value opens a `|` / `|+` block once its comment is cut off. */
+const opensBlock = (value) => /^\|\+?$/.test(value.replace(/ (?:#|\/\/).*$/, '').replace(/\p{White_Space}+$/u, ''));
 
 /**
- * Replaces the value of every literal `:secret` key with `[SECRET]`.
- * Line count and every other character stay as they are.
+ * Replaces every value written under a `:secret` key with `[SECRET]`: the
+ * key's own, a block body, and everything in the group or list below it.
+ * Line count, indentation and key names stay.
  *
  * why: a `.synx` file can hold `db_password:secret hunter2`; the format keeps
  * that out of every output it produces, and a model reading the file is one
  * more output.
  *
+ * safety: this is not the parser, so no line is skipped on a guess: what looks
+ * like a comment or a plain block is still searched for `:secret`, and a group
+ * ends only at a key that neither reading of `###` calls a comment. Every
+ * doubt hides more. `fuzz/mask-property.mjs` checks this against synx-core.
+ *
  * @returns {{ text: string, masked: number }}
  */
 export function maskSecretLiterals(text) {
+  // why: twice — a path declared secret further down hides the lines above too.
+  const secretPaths = new Set();
+  scanSecrets(text, secretPaths);
+  return scanSecrets(text, secretPaths);
+}
+
+/** One pass of the mask; adds the key paths it saw declared secret to `secretPaths`. */
+function scanSecrets(text, secretPaths) {
   const lines = text.split('\n');
   let masked = 0;
-  let blockIndent = -1;
+  // Indent of the open `:secret` key, of its open block, and of a plain block.
+  let secretIndent = -1;
+  let secretBlock = -1;
+  let plainBlock = -1;
+  // `###` read with and without the blocks around it.
   let isInComment = false;
+  let isInNaiveComment = false;
+  // The keys above the current line, for its path.
+  const above = [];
+  // safety: with `- ` items about, synx-core puts keys under other groups than
+  // the indentation says, so there a secret name is secret wherever it stands.
+  const hasList = lines.some((l) => /^\p{White_Space}*- /u.test(l));
+  // Whether the next line with text on it is indented deeper than `indent`.
+  const hasChildren = (from, indent) => {
+    for (let j = from + 1; j < lines.length; j++) {
+      const at = INDENT.exec(lines[j])[0].length;
+      const rest = lines[j].slice(at);
+      if (!rest || (rest.trimEnd() !== '###' && (rest.startsWith('#') || rest.startsWith('//')))) continue;
+      return rest.trimEnd() !== '###' && at > indent;
+    }
+    return false;
+  };
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     const cr = raw.endsWith('\r') ? '\r' : '';
     const line = cr ? raw.slice(0, -1) : raw;
-    const trimmed = line.trim();
-    if (trimmed === '###') {
-      isInComment = !isInComment;
-      blockIndent = -1;
-      continue;
-    }
-    if (isInComment) continue;
-    const indent = line.length - line.trimStart().length;
-    if (blockIndent >= 0) {
-      if (!trimmed) continue;
-      if (indent > blockIndent) {
-        lines[i] = `${line.slice(0, indent)}${SECRET_MASK}${cr}`;
+    const indent = INDENT.exec(line)[0].length;
+    if (indent === line.length) continue;
+    const trimmed = line.slice(indent).trimEnd();
+    const hide = (keptLength) => {
+      if (line.slice(keptLength) === SECRET_MASK) return;
+      lines[i] = `${line.slice(0, keptLength)}${SECRET_MASK}${cr}`;
+      masked++;
+    };
+    if (trimmed === '###') isInNaiveComment = !isInNaiveComment;
+    if (secretBlock >= 0) {
+      if (indent > secretBlock) {
+        hide(indent);
         continue;
       }
-      blockIndent = -1;
+      secretBlock = -1;
     }
-    const parts = splitKeyLine(line);
-    if (!parts || !isLiteralSecretHead(parts.head)) continue;
-    if (parts.value === '|' || parts.value === '|+') {
-      blockIndent = parts.indent;
-      masked++;
+    if (indent <= plainBlock) plainBlock = -1;
+    if (trimmed === '###' && plainBlock < 0) isInComment = !isInComment;
+    const isMarked = trimmed.startsWith('#') || trimmed.startsWith('//');
+    const isComment = isMarked || isInComment || isInNaiveComment;
+    // why: a directive ends no group, and `- ` items may sit at their key's indent.
+    const staysOpen = DIRECTIVE.test(trimmed) || (indent === secretIndent && trimmed.startsWith('- '));
+    if (!isComment && !staysOpen && indent <= secretIndent) secretIndent = -1;
+    const isUnder = secretIndent >= 0;
+    if (isUnder && (isComment || trimmed === '###')) {
+      hide(indent);
       continue;
     }
-    if (!parts.value || parts.value === SECRET_MASK) continue;
-    lines[i] = `${line.slice(0, parts.indent)}${parts.lead}${parts.head}${parts.gap}${SECRET_MASK}${cr}`;
-    masked++;
+    const parts = splitKeyLine(line, indent);
+    if (!parts) {
+      if (isUnder) hide(indent);
+      continue;
+    }
+    const { lead, head, chain, value } = parts;
+    const valueStart = line.length - value.length;
+    const markers = chain.split(':').slice(1);
+    const secretAt = head.indexOf(':secret');
+    const name = head.split(/[[(:]/)[0];
+    const keyIndent = indent + lead.length;
+    while (above.length && above[above.length - 1].indent >= keyIndent) above.pop();
+    const keyPath = hasList ? name : [...above.map((k) => k.name), name].join('\0');
+    // why: a key with a value holds no other keys; synx-core attaches a deeper
+    // line to the group above it.
+    if (!value) above.push({ indent: keyIndent, name });
+    const isMarker = markers.some((m) => m.split(/\p{White_Space}/u)[0] === 'secret');
+    if (secretAt >= 0 && (!isMarker || !isBalanced(head))) {
+      secretPaths.add(keyPath);
+      // Where such a head ends is the parser's guess: hide all that follows.
+      hide(isUnder ? indent : line.indexOf(':secret') + ':secret'.length);
+      if (!isUnder) secretIndent = indent;
+      if (opensBlock(trimmed.replace(/ (?:#|\/\/).*$/, '').split(/[ \t]/).pop())) secretBlock = indent;
+      continue;
+    }
+    const isDeclared = isMarker;
+    if (isDeclared) secretPaths.add(keyPath);
+    // spec: synx-core files markers by the key path, so a later `a` under an
+    // earlier `a:secret` is hidden too.
+    const isSecretKey = isDeclared || secretPaths.has(keyPath);
+    // A blank that is neither space nor tab is part of the marker to synx-core,
+    // and the start of the value to whoever typed it.
+    const oddBlank = isSecretKey || isUnder ? /[^\S \t]|\u0085/u.exec(chain || (isUnder ? head : '')) : null;
+    if (isSecretKey && !isUnder) secretIndent = indent + lead.length;
+    if (opensBlock(value)) {
+      if (isUnder || isSecretKey) secretBlock = indent;
+      else if (plainBlock < 0) plainBlock = indent;
+    }
+    const literal = isSecretKey || isUnder ? HEAD_LITERAL.exec(head) : null;
+    const headAt = indent + lead.length;
+    if (oddBlank || literal) {
+      const blankAt = oddBlank ? (chain ? head.length - chain.length : 0) + oddBlank.index : head.length;
+      hide(headAt + Math.min(blankAt, literal ? literal.index + literal[0].length : head.length));
+    } else if (opensBlock(value)) {
+      continue;
+    } else if (isUnder) {
+      // An item may be bare text with blanks in it: none of it is a key name.
+      if (lead) hide(headAt);
+      else if (value) hide(valueStart);
+      // A bare word with nothing under it is as likely a value as a key.
+      else if (!chain && !hasChildren(i, indent)) hide(indent);
+    } else if (isSecretKey && value) {
+      const others = markers.filter((m) => m !== 'secret');
+      if (!others.length || !others.every((m) => SECRET_SOURCE_MARKERS.has(m))) hide(valueStart);
+    }
   }
   return { text: lines.join('\n'), masked };
+}
+
+/**
+ * The `[start, end)` ranges of `text` that its masked view hides.
+ * `shown` is `maskSecretLiterals(text).text`: same lines, each hidden tail
+ * replaced by the mask.
+ */
+function hiddenRanges(text, shown) {
+  const ranges = [];
+  const shownLines = shown.split('\n');
+  let start = 0;
+  text.split('\n').forEach((line, i) => {
+    if (line !== shownLines[i]) {
+      const kept = shownLines[i].replace(/\r$/, '').length - SECRET_MASK.length;
+      ranges.push([start + kept, start + line.replace(/\r$/, '').length]);
+    }
+    start += line.length + 1;
+  });
+  return ranges;
+}
+
+/**
+ * Applies replacements to a file the model has only seen masked: each `find`
+ * must appear exactly once in that view and lie outside the masked values,
+ * and every character hidden before an edit must be hidden after it.
+ *
+ * safety: matched against the real text, "not found" against "replaced" told
+ * the model whether a guess at a secret was right, one substring at a time.
+ * Hidden characters are followed by position, not looked up by their text: a
+ * value may be shown in part, and a list of guesses holding the right one
+ * passed for text the model had typed. Checked after every edit, because the
+ * next `find` is answered from the view that edit leaves.
+ *
+ * @param {{ find: string, replace: string }[]} replacements
+ */
+export function applyVisibleReplacements(original, replacements) {
+  let s = original;
+  let shown = maskSecretLiterals(s).text;
+  let hidden = hiddenRanges(s, shown);
+  for (const replacement of replacements) {
+    // Throws what the model is entitled to know: absent or ambiguous in its view.
+    applyReplacementsOnce(shown, [replacement]);
+    const before = shown.slice(0, shown.indexOf(replacement.find)).split('\n');
+    const lines = s.split('\n');
+    let at = before[before.length - 1].length;
+    for (let i = 0; i < before.length - 1; i++) at += lines[i].length + 1;
+    const end = at + replacement.find.length;
+    if (!s.startsWith(replacement.find, at) || hidden.some(([from, to]) => at < to && from < end)) {
+      throw new Error('apply_patch: find touches a [SECRET] value; choose text outside it');
+    }
+    s = s.slice(0, at) + replacement.replace + s.slice(end);
+    const shift = replacement.replace.length - replacement.find.length;
+    const moved = hidden.map(([from, to]) => (from >= end ? [from + shift, to + shift] : [from, to]));
+    shown = maskSecretLiterals(s).text;
+    hidden = hiddenRanges(s, shown);
+    if (!moved.every(([from, to]) => hidden.some(([f, t]) => f <= from && to <= t))) {
+      throw new Error('Refused: the edit would show a value that is masked as [SECRET]; keep its :secret marker.');
+    }
+  }
+  return s;
 }
 
 /**

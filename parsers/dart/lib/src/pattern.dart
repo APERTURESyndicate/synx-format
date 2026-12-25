@@ -1017,6 +1017,14 @@ String? _valueQuery(String name, String value) {
 
 // ─── compiler ───────────────────────────────────────────────────────────────
 
+bool _matchesOnlyEmpty(_Node n) => switch (n) {
+      _Char() => false,
+      _Concat(items: var items) => items.every(_matchesOnlyEmpty),
+      _Alt(branches: var bs) => bs.every(_matchesOnlyEmpty),
+      _Repeat(node: var inner, max: var max) => max == 0 || _matchesOnlyEmpty(inner),
+      _ => true,
+    };
+
 class _Compiler {
   final List<int> op = [], a = [], b = [];
   final List<_Set> sets = [];
@@ -1076,6 +1084,13 @@ class _Compiler {
           a[j] = op.length;
         }
       case _Repeat(node: var inner, min: var min, max: var max):
+        // spec: what can only match the empty string is repeated at most once,
+        // as the crate rewrites it — `(?:){4000000000}` is one empty match, and
+        // `^(?:^){4000000000}a` compiles there and must be checked here.
+        if (_matchesOnlyEmpty(inner)) {
+          min = min > 1 ? 1 : min;
+          max = max == 0 ? 0 : 1;
+        }
         for (var k = 0; k < min; k++) {
           _node(inner);
         }

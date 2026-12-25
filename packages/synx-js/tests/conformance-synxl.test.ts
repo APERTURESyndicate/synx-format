@@ -58,6 +58,7 @@ const ERROR_TOKENS: Record<SynxlErrorCondition, string[]> = {
   BlockCombinedWithType: ['BlockCombinedWithType', 'BlockWithType'],
   ZeroArityFieldList: ['ZeroArityFieldList', 'FieldListArityZero', 'ZeroArity', 'ArityZero'],
   LimitExceeded: ['LimitExceeded'],
+  Unwritable: ['Unwritable'],
 };
 
 interface CaseResult {

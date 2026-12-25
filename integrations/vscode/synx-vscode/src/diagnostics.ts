@@ -6,13 +6,8 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import { parseSynx, ParsedDoc, SynxNode, safeCalc } from './parser';
-
-const KNOWN_MARKERS = new Set([
-  'random', 'calc', 'env', 'alias', 'ref', 'inherit', 'i18n', 'secret', 'default',
-  'unique', 'include', 'import', 'geo', 'template', 'split', 'join',
-  'clamp', 'round', 'map', 'format', 'fallback', 'once', 'version', 'watch', 'spam',
-  'prompt', 'vision', 'audio',
-]);
+import { resolveIncludePath } from './safety';
+import { KNOWN_MARKERS, collectMarkerArgIndexes } from './markers';
 
 const KNOWN_CONSTRAINTS = new Set([
   'min', 'max', 'type', 'required', 'readonly', 'pattern', 'enum',
@@ -22,22 +17,8 @@ const KNOWN_TYPES = new Set(['int', 'float', 'bool', 'string', 'random', 'random
 
 const DELIM_KEYWORDS = new Set(['space', 'pipe', 'dash', 'dot', 'semi', 'tab', 'slash']);
 
-const ARG_MARKERS = new Set([
-  'inherit',
-  'default',
-  'map',
-  'round',
-  'clamp',
-  'format',
-  'version',
-  'fallback',
-  'watch',
-  'i18n',
-  'include',
-  'import',
-  'spam',
-  'prompt',
-]);
+// One hostile line can name a hundred thousand missing keys.
+const MAX_DIAGNOSTICS = 1000;
 
 export function createDiagnostics(context: vscode.ExtensionContext): vscode.DiagnosticCollection {
   const collection = vscode.languages.createDiagnosticCollection('synx');
@@ -76,19 +57,27 @@ function runValidation(doc: vscode.TextDocument, collection: vscode.DiagnosticCo
     }
   }
 
+  const staticLine = lines.findIndex(l => l.trim() === '!static');
+  if (staticLine !== -1) {
+    diagnostics.push(mkDiag(staticLine, 0, lines[staticLine].length,
+      '"!static" is not a directive: the parser reads it as a key. Remove the line; static is the default.',
+      vscode.DiagnosticSeverity.Warning));
+  }
+
   // ── Key-level checks ──
-  const keysByScope = new Map<string, Map<string, number>>();
+  // By indent, then by parent: a list item forgets every deeper indent, and
+  // walking all scopes for each item was quadratic.
+  const keysByIndent = new Map<number, Map<string, Set<string>>>();
+  let aliasesByTarget: Map<string, SynxNode[]> | undefined;
 
   for (const node of parsed.allNodes) {
+    if (diagnostics.length >= MAX_DIAGNOSTICS) break;
     if (node.isListItem) {
       // Each list item starts a new scope for its children —
       // clear tracked keys at deeper indent levels so the next item's
       // sub-keys are not reported as duplicates.
-      for (const [sk] of keysByScope) {
-        const colonIdx = sk.indexOf(':');
-        if (parseInt(sk.substring(0, colonIdx)) > node.indent) {
-          keysByScope.delete(sk);
-        }
+      for (const indent of keysByIndent.keys()) {
+        if (indent > node.indent) keysByIndent.delete(indent);
       }
       continue;
     }
@@ -108,14 +97,16 @@ function runValidation(doc: vscode.TextDocument, collection: vscode.DiagnosticCo
     }
 
     // Duplicate key at same scope
-    const scopeKey = `${node.indent}:${getParentPath(node)}`;
-    if (!keysByScope.has(scopeKey)) keysByScope.set(scopeKey, new Map());
-    const scope = keysByScope.get(scopeKey)!;
+    if (!keysByIndent.has(node.indent)) keysByIndent.set(node.indent, new Map());
+    const scopes = keysByIndent.get(node.indent)!;
+    const parentKey = getParentPath(node);
+    if (!scopes.has(parentKey)) scopes.set(parentKey, new Set());
+    const scope = scopes.get(parentKey)!;
     if (scope.has(node.key)) {
       diagnostics.push(mkDiag(node.line, node.column, node.column + node.key.length,
         `Duplicate key "${node.key}" at this level`, vscode.DiagnosticSeverity.Warning));
     }
-    scope.set(node.key, node.line);
+    scope.add(node.key);
 
     // Type hint
     if (node.typeHint && !KNOWN_TYPES.has(node.typeHint)) {
@@ -183,10 +174,9 @@ function runValidation(doc: vscode.TextDocument, collection: vscode.DiagnosticCo
           }
         } else {
           // Look for the target node and check if it aliases back to key
-          const targetNode = parsed.allNodes.find(n =>
-            n.markers.includes('alias') &&
-            n.rawValue?.trim() === key &&
-            (n.key === target || n.dotPath === target || n.dotPath === siblingPath)
+          aliasesByTarget ??= groupAliases(parsed);
+          const targetNode = aliasesByTarget.get(key)?.find(n =>
+            n.key === target || n.dotPath === target || n.dotPath === siblingPath
           );
           if (targetNode) {
             const vpos = raw.lastIndexOf(target);
@@ -203,6 +193,7 @@ function runValidation(doc: vscode.TextDocument, collection: vscode.DiagnosticCo
         const expr = node.rawValue;
         const identifiers = expr.match(/[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*/g) || [];
         for (const id of identifiers) {
+          if (diagnostics.length >= MAX_DIAGNOSTICS) break;
           if (parsed.keyMap.has(id)) {
             continue;
           }
@@ -222,15 +213,15 @@ function runValidation(doc: vscode.TextDocument, collection: vscode.DiagnosticCo
 
       // ── :include / :import → check file exists ──
       const includePath = getFileMarkerArg(node, ['include', 'import']);
-      if (includePath && parsed.mode === 'active') {
-        const docDir = path.dirname(doc.uri.fsPath);
-        const resolved = path.resolve(docDir, includePath);
-        if (!fs.existsSync(resolved)) {
-          const vpos = raw.lastIndexOf(includePath);
-          if (vpos !== -1) {
-            diagnostics.push(mkDiag(node.line, vpos, vpos + includePath.length,
-              `File "${includePath}" not found`, vscode.DiagnosticSeverity.Error));
-          }
+      if (includePath && parsed.mode === 'active' && doc.uri.scheme === 'file') {
+        const resolved = resolveIncludePath(path.dirname(doc.uri.fsPath), includePath);
+        const problem = resolved === null
+          ? `Path "${includePath}" must be relative and stay inside the document's folder`
+          : fs.existsSync(resolved) ? undefined : `File "${includePath}" not found`;
+        const vpos = raw.lastIndexOf(includePath);
+        if (problem && vpos !== -1) {
+          diagnostics.push(mkDiag(node.line, vpos, vpos + includePath.length,
+            problem, vscode.DiagnosticSeverity.Error));
         }
       }
 
@@ -312,6 +303,7 @@ function runValidation(doc: vscode.TextDocument, collection: vscode.DiagnosticCo
       if (node.markers.includes('template') && node.rawValue && parsed.mode === 'active') {
         const placeholders = node.rawValue.match(/\{(\w+(?:\.\w+)*)\}/g) || [];
         for (const ph of placeholders) {
+          if (diagnostics.length >= MAX_DIAGNOSTICS) break;
           const ref = ph.slice(1, -1);
           const parentPath = node.dotPath.includes('.') ? node.dotPath.slice(0, node.dotPath.lastIndexOf('.')) : '';
           const siblingPath = parentPath ? `${parentPath}.${ref}` : ref;
@@ -378,7 +370,26 @@ function runValidation(doc: vscode.TextDocument, collection: vscode.DiagnosticCo
     }
   }
 
+  // Messages quote what the line says; on a `:secret` line they only point at it.
+  for (const d of diagnostics) {
+    if (parsed.secretLines.has(d.range.start.line)) {
+      d.message = 'Problem on a :secret line (details hidden)';
+    }
+  }
+
   collection.set(doc.uri, diagnostics);
+}
+
+function groupAliases(parsed: ParsedDoc): Map<string, SynxNode[]> {
+  const byTarget = new Map<string, SynxNode[]>();
+  for (const n of parsed.allNodes) {
+    if (!n.markers.includes('alias') || !n.rawValue) continue;
+    const target = n.rawValue.trim();
+    const group = byTarget.get(target);
+    if (group) group.push(n);
+    else byTarget.set(target, [n]);
+  }
+  return byTarget;
 }
 
 function getParentPath(node: SynxNode): string {
@@ -429,25 +440,4 @@ function getInheritRefs(node: SynxNode): string[] {
   const raw = node.rawValue?.trim() ?? '';
   if (!raw) return [];
   return raw.split(/\s+/).filter(Boolean);
-}
-
-function collectMarkerArgIndexes(markers: string[]): Set<number> {
-  const result = new Set<number>();
-  for (let i = 0; i < markers.length; i++) {
-    const marker = markers[i];
-    if (!ARG_MARKERS.has(marker)) continue;
-
-    if (marker === 'inherit') {
-      for (let j = i + 1; j < markers.length; j++) {
-        if (KNOWN_MARKERS.has(markers[j])) break;
-        result.add(j);
-      }
-      continue;
-    }
-
-    if (i + 1 < markers.length && !KNOWN_MARKERS.has(markers[i + 1])) {
-      result.add(i + 1);
-    }
-  }
-  return result;
 }

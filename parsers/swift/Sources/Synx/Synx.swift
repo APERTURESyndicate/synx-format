@@ -4,7 +4,7 @@ import Foundation
 public enum Synx {
 
     /// The SYNX release this port implements.
-    public static let version = "3.8.1"
+    public static let version = "3.8.2"
 
     /// Parse SYNX text and return its top-level object (static mode only).
     public static func parse(_ text: String) -> SynxObject {
@@ -70,16 +70,38 @@ public enum Synx {
         switch SynxBinary.decompile(data) {
         case .failure(let e): return .failure(e)
         case .success(let pr):
-            var out = ""
-            if pr.tool   { out += "!tool\n" }
-            if pr.schema { out += "!schema\n" }
-            if pr.llm    { out += "!llm\n" }
-            if pr.mode == .active { out += "!active\n" }
-            if pr.locked { out += "!lock\n" }
-            if !out.isEmpty { out += "\n" }
-            out += SynxStringify.stringify(pr.root)
-            return .success(out)
+            let resolved = (data[data.index(data.startIndex, offsetBy: 6)] & SynxBinary.flagResolved) != 0
+            return text(of: pr, resolved: resolved)
         }
+    }
+
+    /// The SYNX text of a decoded `.synxb` file. Apart from `decompile` so that
+    /// it is tested where there is no decoder.
+    static func text(of pr: SynxParseResult, resolved: Bool) -> Result<String, SynxBinaryError> {
+        // safety: SYNX text is a map of keys. Stringify of a bare scalar or list
+        // gave text that reads back as something else.
+        guard case .object = pr.root else {
+            return .failure(.malformed("the root of this .synxb file is not an object; it has no text form"))
+        }
+        var out = ""
+        if pr.tool   { out += "!tool\n" }
+        if pr.schema { out += "!schema\n" }
+        if pr.llm    { out += "!llm\n" }
+        // A resolved file holds results: under `!active` its strings would be
+        // resolved a second time, as markers of a document nobody wrote.
+        if pr.mode == .active && !resolved { out += "!active\n" }
+        if pr.locked { out += "!lock\n" }
+        for inc in pr.includes { out += "!include \(inc.path) \(inc.alias)\n" }
+        // safety: a path and an alias are strings of the file's author. A line
+        // break in one started a line of its own — `!active`, a key with a
+        // marker — in the text of a file flagged static.
+        if !pr.includes.isEmpty && SynxParser.parse(out).includes != pr.includes {
+            return .failure(.malformed("an !include line of this .synxb file has no text form"))
+        }
+        if !out.isEmpty { out += "\n" }
+        // A document still to be resolved is read in the order of its keys.
+        out += SynxStringify.stringify(pr.root, inOrder: pr.mode == .active && !resolved)
+        return .success(out)
     }
 
     /// True if `data` starts with the `.synxb` magic.

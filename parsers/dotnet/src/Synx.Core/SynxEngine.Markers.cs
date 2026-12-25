@@ -30,10 +30,10 @@ public static partial class SynxEngine
                 "env" => Mk.Env, "fallback" => Mk.Fallback, "format" => Mk.Format, "geo" => Mk.Geo,
                 "i18n" => Mk.I18n, "import" => Mk.Import, "include" => Mk.Include, "join" => Mk.Join,
                 "map" => Mk.Map, "once" => Mk.Once, "prompt" => Mk.Prompt, "random" => Mk.Random,
-                "ref" => Mk.Ref, "replace" => Mk.Replace, "round" => Mk.Round, "secret" => Mk.Secret,
+                "ref" => Mk.Ref, "replace" => Mk.Replace, "round" => Mk.Round,
                 "sort" => Mk.Sort, "spam" => Mk.Spam, "split" => Mk.Split, "sum" => Mk.Sum,
                 "unique" => Mk.Unique, "version" => Mk.Version, "watch" => Mk.Watch,
-                _ => Mk.None,
+                _ => SynxMeta.NamesSecret(m) ? Mk.Secret : Mk.None,
             };
         }
         return bits;
@@ -45,12 +45,16 @@ public static partial class SynxEngine
         return i < markers.Count ? markers[i] : null;
     }
 
-    private static void ApplyMarkers(Ctx ctx, Dictionary<string, SynxValue> map, string key, SynxMeta meta, string path)
+    private static void ApplyMarkers(Ctx ctx, Dictionary<string, SynxValue> map, string key, SynxMeta meta, string path, int depth, bool inSecret)
     {
         var markers = meta.Markers;
         var options = ctx.Options;
         var root = ctx.Root;
         var mb = MarkerBits(markers);
+        // safety: an engine error stays readable under `:secret` — it is a failure to report —
+        // so it must not quote the value it failed on. Asked of the key's own chain alone, a
+        // key inside a `:secret` group quoted it.
+        var secret = inSecret || (mb & Mk.Secret) != 0;
 
         // ── :spam ── key:spam:MAX_CALLS[:WINDOW_SEC] target
         if ((mb & Mk.Spam) != 0)
@@ -65,7 +69,9 @@ public static partial class SynxEngine
             var target = map.TryGetValue(key, out var tv) ? ValueToString(tv) : key;
             if (!AllowSpam(key + "::" + target, maxCalls, windowSec))
             {
-                map[key] = new SynxValue.Str($"SPAM_ERR: '{target}' exceeded {maxCalls} calls per {windowSec}s");
+                // safety: the target is the key's own value, and under `:secret` that is the secret.
+                var shown = secret ? "[SECRET]" : target;
+                map[key] = new SynxValue.Str($"SPAM_ERR: '{shown}' exceeded {maxCalls} calls per {windowSec}s");
                 return;
             }
             if (map.TryGetValue(key, out var cur))
@@ -73,7 +79,7 @@ public static partial class SynxEngine
                 var t = ValueToString(cur);
                 var resolved = DeepGet(root, t) ?? (map.TryGetValue(t, out var lm) ? lm : null);
                 if (resolved != null)
-                    map[key] = CloneValue(resolved);
+                    map[key] = BudgetedCopy(resolved, depth);
             }
         }
 
@@ -88,25 +94,29 @@ public static partial class SynxEngine
                     map[key] = new SynxValue.Str($"INCLUDE_ERR: max include depth ({maxD}) exceeded");
                     return;
                 }
-                // `:include` with `:secret` masks the leaves of the included tree.
                 var isSecret = (mb & Mk.Secret) != 0;
+                var shownPath = PathToShow(fp.Value, secret);
                 if (path.Length == 0 && ctx.Preresolved.TryGetValue(key, out var pre) && pre.Path == fp.Value)
                 {
-                    map[key] = isSecret ? MaskSecretValue(CloneValue(pre.Root)) : pre.Root;
+                    map[key] = PlacedDocument(pre.Root, depth, isSecret);
                     return;
                 }
                 try
                 {
-                    var full = JailPath(options.BasePath ?? ".", fp.Value);
+                    var full = JailPath(options.BasePath ?? ".", fp.Value, shownPath);
                     CheckFileSize(full);
-                    var includedRoot = ReadAndResolve(full, fp.Value, options).Root;
-                    map[key] = isSecret ? MaskSecretValue(includedRoot) : includedRoot;
+                    var includedRoot = ReadAndResolve(full, shownPath, options, secret).Root;
+                    map[key] = PlacedDocument(includedRoot, depth, isSecret);
                 }
                 catch (Exception e)
                 {
-                    map[key] = new SynxValue.Str("INCLUDE_ERR: " + e.Message);
+                    map[key] = new SynxValue.Str("INCLUDE_ERR: " + FileError(e, shownPath));
                 }
             }
+            // safety: the chain ends here, so `:secret` is applied here — a value that was
+            // not a path (`k:secret:include 5`) stayed in the clear.
+            if ((mb & Mk.Secret) != 0 && map.TryGetValue(key, out var unplaced))
+                map[key] = MaskSecretValue(unplaced);
             return;
         }
 
@@ -123,8 +133,11 @@ public static partial class SynxEngine
                     envVal = Environment.GetEnvironmentVariable(varName.Value);
                 var forceStr = WantsString(meta);
                 var di = markers.IndexOf("default");
+                // safety: a copy like any other. 100 000 keys that read one variable of
+                // 8 KB made 780 MB out of a document of 1.2 MB.
                 if (!string.IsNullOrEmpty(envVal))
-                    map[key] = forceStr ? new SynxValue.Str(envVal) : CastPrimitive(envVal);
+                    map[key] = !Charge(SynxNum.Utf8Len(envVal)) ? new SynxValue.Str(LimitErr)
+                        : forceStr ? new SynxValue.Str(envVal) : CastPrimitive(envVal);
                 else if (di >= 0 && markers.Count > di + 1)
                 {
                     // All parts after `default`, joined back: IPs (0.0.0.0) and URLs survive.
@@ -163,17 +176,17 @@ public static partial class SynxEngine
         {
             if (map.TryGetValue(key, out var refVal) && refVal is SynxValue.Str tgt)
             {
-                var resolved = DeepGet(root, tgt.Value)
-                               ?? (map.TryGetValue(tgt.Value, out var local) ? local : null)
-                               ?? new SynxValue.Null();
-                SynxValue result = CloneValue(resolved);
+                var found = DeepGet(root, tgt.Value)
+                            ?? (map.TryGetValue(tgt.Value, out var local) ? local : null);
+                var resolved = found != null ? BudgetedCopy(found, depth) : new SynxValue.Null();
+                var result = resolved;
                 if ((mb & Mk.Calc) != 0 && ValueAsNumber(resolved) is { } n
                     && Arg(markers, "calc", 1) is { Length: > 0 } calcExpr && "+-*/%".Contains(calcExpr[0]))
                 {
                     var expr = SynxNum.FormatNumber(n) + " " + calcExpr;
                     result = SynxSafeCalc.TryEval(expr, out var r, out var err)
                         ? NumberValue(r)
-                        : new SynxValue.Str("CALC_ERR: " + err);
+                        : new SynxValue.Str(CalcError(err, secret));
                 }
                 map[key] = result;
             }
@@ -220,7 +233,7 @@ public static partial class SynxEngine
                     return;
                 }
                 var rootMap = (root as SynxValue.Obj)?.Map;
-                var resolved = SubstituteCalcVars(expr, map, key, rootMap, ctx.RootSpecial);
+                var resolved = SubstituteCalcVars(expr, map, key, rootMap, ctx.RootSpecial, ctx.CalcKeys);
                 if (resolved != null)
                     resolved = ResolveCalcDots(resolved, root);
                 if (resolved == null)
@@ -230,7 +243,7 @@ public static partial class SynxEngine
                 }
                 map[key] = SynxSafeCalc.TryEval(resolved, out var cr, out var cerr)
                     ? NumberValue(cr)
-                    : new SynxValue.Str("CALC_ERR: " + cerr);
+                    : new SynxValue.Str(CalcError(cerr, secret));
             }
         }
 
@@ -270,7 +283,7 @@ public static partial class SynxEngine
                         map[key] = new SynxValue.Str($"ALIAS_ERR: circular alias detected: {a} → {b}");
                     }
                     else
-                        map[key] = targetVal != null ? CloneValue(targetVal) : new SynxValue.Null();
+                        map[key] = targetVal != null ? BudgetedCopy(targetVal, depth) : new SynxValue.Null();
                 }
             }
         }
@@ -323,14 +336,15 @@ public static partial class SynxEngine
         {
             if (map.TryGetValue(key, out var spv) && spv is SynxValue.Str ss)
             {
-                var sep = Arg(markers, "split", 1) is { } sk ? DelimiterFromKeyword(sk) : ",";
-                var items = new List<SynxValue>();
-                foreach (var p in RustSplit(ss.Value, sep))
-                {
-                    var t = p.Trim();
-                    if (t.Length > 0) items.Add(CastPrimitive(t));
-                }
-                map[key] = new SynxValue.Arr(items);
+                var sep = SplitSeparator(markers);
+                var parts = SplitParts(ss.Value, sep);
+                // safety: a text that was copied here is charged by its length, and each byte
+                // of `x,x,x` becomes a value many times its size. A text that stands in the
+                // document is not charged, as nothing repeats it.
+                var copied = (mb & (Mk.Env | Mk.Ref | Mk.Alias | Mk.Spam)) != 0;
+                map[key] = copied && !Charge(parts.Count() * ValueCost)
+                    ? new SynxValue.Str(LimitErr)
+                    : new SynxValue.Arr([.. parts.Select(t => CastPrimitive(t))]);
             }
         }
 
@@ -340,7 +354,12 @@ public static partial class SynxEngine
             if (map.TryGetValue(key, out var jv) && jv is SynxValue.Arr ja)
             {
                 var sep = Arg(markers, "join", 1) is { } jk ? DelimiterFromKeyword(jk) : ",";
-                map[key] = new SynxValue.Str(string.Join(sep, ja.Items.Select(ValueToString)));
+                // safety: the separator is as long as the document likes and is written
+                // once per item.
+                var separators = (long)SynxNum.Utf8Len(sep) * Math.Max(0, ja.Items.Count - 1);
+                map[key] = new SynxValue.Str(separators > ja.Items.Count && !Charge(separators)
+                    ? LimitErr
+                    : string.Join(sep, ja.Items.Select(ValueToString)));
             }
         }
 
@@ -424,7 +443,13 @@ public static partial class SynxEngine
         {
             var pat = Arg(markers, "format", 1) ?? "%s";
             if (map.TryGetValue(key, out var fv))
-                map[key] = new SynxValue.Str(ApplyFormatPattern(pat, fv));
+            {
+                var formatted = ApplyFormatPattern(pat, fv);
+                // safety: a width of 4096 on a twenty-byte line is a 200-fold growth.
+                if (fv is SynxValue.Int or SynxValue.Float && !Charge(SynxNum.Utf8Len(formatted)))
+                    formatted = LimitErr;
+                map[key] = new SynxValue.Str(formatted);
+            }
         }
 
         // ── :replace:FROM:TO ── literal substring replacement; TO defaults to deletion
@@ -435,7 +460,21 @@ public static partial class SynxEngine
                 var from = Arg(markers, "replace", 1) ?? "";
                 var to = Arg(markers, "replace", 2) ?? "";
                 if (from.Length > 0)
-                    map[key] = new SynxValue.Str(rps.Value.Replace(from, to, StringComparison.Ordinal));
+                {
+                    // safety: `:replace:a:<long>` on a run of `a` multiplies the two lengths;
+                    // the growth is known before a byte is written.
+                    long grown = 0;
+                    var longer = SynxNum.Utf8Len(to) - SynxNum.Utf8Len(from);
+                    if (longer > 0)
+                    {
+                        for (var at = rps.Value.IndexOf(from, StringComparison.Ordinal); at >= 0;
+                             at = rps.Value.IndexOf(from, at + from.Length, StringComparison.Ordinal))
+                            grown += longer;
+                    }
+                    map[key] = new SynxValue.Str(grown > 0 && !Charge(grown)
+                        ? LimitErr
+                        : rps.Value.Replace(from, to, StringComparison.Ordinal));
+                }
             }
         }
 
@@ -523,19 +562,7 @@ public static partial class SynxEngine
         {
             var gen = Arg(markers, "once", 1) ?? "uuid";
             var lockPath = Path.Combine(options.BasePath ?? ".", ".synx.lock");
-            if (ReadLock(lockPath, key) is { } existing)
-                map[key] = new SynxValue.Str(existing);
-            else
-            {
-                var generated = gen switch
-                {
-                    "timestamp" => DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture),
-                    "random" => (NextU64() % uint.MaxValue).ToString(CultureInfo.InvariantCulture),
-                    _ => GenerateUuid(),
-                };
-                WriteLock(lockPath, key, generated);
-                map[key] = new SynxValue.Str(generated);
-            }
+            map[key] = new SynxValue.Str(OnceValue(lockPath, key, gen));
         }
 
         // ── :version ── key:version:OP:REQUIRED value → bool
@@ -560,29 +587,30 @@ public static partial class SynxEngine
                     map[key] = new SynxValue.Str($"WATCH_ERR: max include depth ({maxD}) exceeded");
                     return;
                 }
+                var shownPath = PathToShow(wp.Value, secret);
                 string full;
                 try
                 {
-                    full = JailPath(options.BasePath ?? ".", wp.Value);
+                    full = JailPath(options.BasePath ?? ".", wp.Value, shownPath);
                     CheckFileSize(full);
                 }
                 catch (Exception e)
                 {
-                    map[key] = new SynxValue.Str("WATCH_ERR: " + e.Message);
+                    map[key] = new SynxValue.Str("WATCH_ERR: " + FileError(e, shownPath));
                     return;
                 }
                 var kp = Arg(markers, "watch", 1);
                 try
                 {
-                    var content = ReadText(full, wp.Value);
+                    var content = ReadText(full, shownPath);
                     var ext = Path.GetExtension(full).TrimStart('.');
-                    map[key] = kp != null
+                    map[key] = PlacedDocument(kp != null
                         ? ExtractFromContent(content, kp, ext) ?? new SynxValue.Null()
-                        : new SynxValue.Str(content.Trim());
+                        : new SynxValue.Str(content.Trim()), depth, false);
                 }
                 catch (Exception e)
                 {
-                    map[key] = new SynxValue.Str("WATCH_ERR: " + e.Message);
+                    map[key] = new SynxValue.Str("WATCH_ERR: " + FileError(e, shownPath));
                 }
             }
         }
@@ -604,7 +632,10 @@ public static partial class SynxEngine
         {
             var label = Arg(markers, "prompt", 1) ?? key;
             if (map.TryGetValue(key, out var pv))
-                map[key] = new SynxValue.Str(label + " (SYNX):\n```synx\n" + StringifyValue(pv, 0) + "```");
+            {
+                var block = label + " (SYNX):\n```synx\n" + StringifyValue(pv, 0) + "```";
+                map[key] = new SynxValue.Str(Charge(SynxNum.Utf8Len(block)) ? block : LimitErr);
+            }
         }
 
         // ── WASM custom markers ──
@@ -618,6 +649,15 @@ public static partial class SynxEngine
                 var markerIdx = markers.IndexOf(marker);
                 var args = markers.Skip(markerIdx + 1).ToList();
                 var currentValue = map.TryGetValue(key, out var cv) ? cv : new SynxValue.Null();
+                if (secret)
+                {
+                    // safety: a module sees the mask, not the secret — not the default it
+                    // falls back to, and not a key of a `:secret` group, masked only with
+                    // the group.
+                    currentValue = MaskSecretValue(CloneValue(currentValue));
+                    var fallback = args.IndexOf("default");
+                    for (var i = fallback + 1; fallback >= 0 && i < args.Count; i++) args[i] = "[SECRET]";
+                }
                 try
                 {
                     map[key] = wasmRt.ApplyMarker(marker, currentValue, args);
@@ -632,14 +672,14 @@ public static partial class SynxEngine
 
         // ── Constraint validation (always last, after all markers resolved) ──
         if (meta.Constraints is { } constr)
-            ValidateConstraints(map, key, constr);
+            ValidateConstraints(map, key, constr, inSecret);
     }
 
     private static bool SafePathExists(string baseDir, string rel)
     {
         try
         {
-            var full = JailPath(baseDir, rel);
+            var full = JailPath(baseDir, rel, rel);
             return File.Exists(full) || Directory.Exists(full);
         }
         catch
@@ -674,5 +714,45 @@ public static partial class SynxEngine
             return x.CompareTo(y);
         }
         return a.Length.CompareTo(b.Length);
+    }
+
+    /// <summary>What <c>:split</c> in this chain cuts at.</summary>
+    private static string SplitSeparator(List<string> markers) =>
+        Arg(markers, "split", 1) is { } word ? DelimiterFromKeyword(word) : ",";
+
+    private static IEnumerable<string> SplitParts(string text, string separator) =>
+        RustSplit(text, separator).Select(p => p.Trim()).Where(t => t.Length > 0);
+
+    /// <summary>
+    /// What the items of a copied <c>key:split</c> text will cost against the budget. The text may
+    /// be one of a list or a group that <c>:random</c>, <c>:geo</c> or <c>:i18n</c> picks from
+    /// first, or a default in the chain itself: the longest counts.
+    /// </summary>
+    private static long SplitCost(SynxValue? value, SynxMeta meta)
+    {
+        if (!meta.Markers.Contains("split")) return 0;
+        var separator = SplitSeparator(meta.Markers);
+        long Most(SynxValue? v) => v switch
+        {
+            SynxValue.Str s => SplitParts(s.Value, separator).Count(),
+            SynxValue.Arr a => a.Items.Select(Most).DefaultIfEmpty().Max(),
+            SynxValue.Obj o => o.Map.Values.Select(Most).DefaultIfEmpty().Max(),
+            _ => 0,
+        };
+        return Math.Max(Most(value), meta.Markers.Max(text => (long)SplitParts(text, separator).Count())) * ValueCost;
+    }
+
+    /// <summary>The value a metadata path leads to from <paramref name="value"/>.</summary>
+    private static SynxValue? ValueBelow(SynxValue? value, string path)
+    {
+        if (path.Length == 0) return value;
+        foreach (var segment in SynxParserCore.MetaPathSegments(path))
+        {
+            if (value is SynxValue.Obj o) value = o.Map.GetValueOrDefault(segment);
+            else if (value is SynxValue.Arr a && segment.StartsWith('#')
+                     && int.TryParse(segment.AsSpan(1), out var i) && i >= 0 && i < a.Items.Count) value = a.Items[i];
+            else return null;
+        }
+        return value;
     }
 }

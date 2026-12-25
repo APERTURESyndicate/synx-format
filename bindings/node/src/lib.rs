@@ -65,7 +65,7 @@ fn value_to_js(env: &Env, val: &Value) -> Result<JsUnknown> {
 /// without a depth limit (24 KB of nested arrays overflowed the native stack,
 /// a value that contains itself aborted the process) and an array reserved
 /// its declared length (`length = 2^32 - 1` asked for 256 GiB and aborted).
-fn js_to_value(env: &Env, val: JsUnknown, depth: usize) -> Result<Value> {
+fn js_to_value(val: JsUnknown, depth: usize) -> Result<Value> {
     match val.get_type()? {
         napi::ValueType::Null | napi::ValueType::Undefined => Ok(Value::Null),
         napi::ValueType::Boolean => {
@@ -119,7 +119,7 @@ fn js_to_value(env: &Env, val: JsUnknown, depth: usize) -> Result<Value> {
                 let mut arr = Vec::with_capacity(len as usize);
                 for i in 0..len {
                     let item: JsUnknown = obj.get_element(i)?;
-                    arr.push(js_to_value(env, item, depth + 1)?);
+                    arr.push(js_to_value(item, depth + 1)?);
                 }
                 Ok(Value::Array(arr))
             } else {
@@ -132,7 +132,7 @@ fn js_to_value(env: &Env, val: JsUnknown, depth: usize) -> Result<Value> {
                 for i in 0..count {
                     let key: napi::JsString = names.get_element(i)?;
                     let v: JsUnknown = obj.get_property(key)?;
-                    map.insert(js_string_text(key)?, js_to_value(env, v, depth + 1)?);
+                    map.insert(js_string_text(key)?, js_to_value(v, depth + 1)?);
                 }
                 Ok(Value::Object(map))
             }
@@ -158,48 +158,69 @@ fn js_string_text(s: napi::JsString) -> Result<String> {
     Ok(String::from_utf16_lossy(&units[..len.min(units.len())]))
 }
 
+/// The option `name`, unless the caller left it out.
+fn option_of(options: &napi::JsObject, name: &str) -> Result<Option<JsUnknown>> {
+    let value: JsUnknown = options.get_named_property(name)?;
+    Ok(match value.get_type()? {
+        napi::ValueType::Undefined | napi::ValueType::Null => None,
+        _ => Some(value),
+    })
+}
+
+/// `{ env?: Record<string, string>, basePath?: string }` as engine options.
+///
+/// safety: an option of the wrong type was dropped without a word, and a
+/// dropped `env` means the process environment — what the caller passed it to
+/// keep the document away from.
+fn options_of(js_options: Option<&napi::JsObject>) -> Result<Options> {
+    let mut options = Options::default();
+    let Some(js_options) = js_options else {
+        return Ok(options);
+    };
+    if let Some(value) = option_of(js_options, "env")? {
+        if value.get_type()? != napi::ValueType::Object {
+            return Err(napi::Error::from_reason("SYNX: `env` must be an object of strings"));
+        }
+        let env_object: napi::JsObject = value.try_into()?;
+        let mut env = std::collections::HashMap::new();
+        for key in napi::JsObject::keys(&env_object)? {
+            if let Ok(value) = env_object.get_named_property::<napi::JsString>(&key) {
+                env.insert(key, value.into_utf8()?.as_str()?.to_string());
+            }
+        }
+        options.env = Some(env);
+    }
+    if let Some(value) = option_of(js_options, "basePath")? {
+        if value.get_type()? != napi::ValueType::String {
+            return Err(napi::Error::from_reason("SYNX: `basePath` must be a string"));
+        }
+        let path: napi::JsString = value.try_into()?;
+        options.base_path = Some(path.into_utf8()?.as_str()?.to_string());
+    }
+    Ok(options)
+}
+
 /// Parse a SYNX string. Returns a JS object.
-#[napi]
+#[napi(catch_unwind)]
 pub fn parse(env: Env, text: String) -> Result<JsUnknown> {
     let result = synx_core::parse(&text);
     value_to_js(&env, &result.root)
 }
 
 /// Parse a SYNX string as JSON. Returns a JSON string (faster for large files).
-#[napi]
+#[napi(catch_unwind)]
 pub fn parse_to_json(text: String) -> String {
     let result = synx_core::parse(&text);
     synx_core::to_json(&result.root)
 }
 
 /// Parse a SYNX string with active mode engine resolution.
-/// Optionally accepts an options object with `env` (Record<string, string>).
-#[napi]
+/// Optionally accepts `{ env, basePath }`.
+#[napi(catch_unwind)]
 pub fn parse_active(env: Env, text: String, options: Option<napi::JsObject>) -> Result<JsUnknown> {
     let mut result = synx_core::parse(&text);
     if result.mode == Mode::Active {
-        let mut opts = Options::default();
-        if let Some(ref js_opts) = options {
-            // Read env: Record<string, string>
-            if let Ok(env_obj) = js_opts.get_named_property::<napi::JsObject>("env") {
-                let mut hm = std::collections::HashMap::new();
-                let keys = napi::JsObject::keys(&env_obj)?;
-                for key in keys {
-                    if let Ok(val) = env_obj.get_named_property::<napi::JsString>(&key) {
-                        if let Ok(s) = val.into_utf8() {
-                            hm.insert(key, s.as_str()?.to_string());
-                        }
-                    }
-                }
-                opts.env = Some(hm);
-            }
-            // Read basePath: string
-            if let Ok(bp) = js_opts.get_named_property::<napi::JsString>("basePath") {
-                if let Ok(s) = bp.into_utf8() {
-                    opts.base_path = Some(s.as_str()?.to_string());
-                }
-            }
-        }
+        let opts = options_of(options.as_ref())?;
         synx_core::resolve(&mut result, &opts);
     }
     value_to_js(&env, &result.root)
@@ -208,25 +229,11 @@ pub fn parse_active(env: Env, text: String, options: Option<napi::JsObject>) -> 
 /// Parse a `!tool` SYNX string. Returns `{ tool: "name", params: { ... } }` for calls,
 /// or `{ tools: [ { name, params } ] }` for schema definitions.
 /// If the text is also `!active`, markers are resolved before reshaping.
-#[napi]
+#[napi(catch_unwind)]
 pub fn parse_tool(env: Env, text: String, options: Option<napi::JsObject>) -> Result<JsUnknown> {
     let mut result = synx_core::parse(&text);
     if result.mode == Mode::Active {
-        let mut opts = Options::default();
-        if let Some(ref js_opts) = options {
-            if let Ok(env_obj) = js_opts.get_named_property::<napi::JsObject>("env") {
-                let mut hm = std::collections::HashMap::new();
-                let keys = napi::JsObject::keys(&env_obj)?;
-                for key in keys {
-                    if let Ok(val) = env_obj.get_named_property::<napi::JsString>(&key) {
-                        if let Ok(s) = val.into_utf8() {
-                            hm.insert(key, s.as_str()?.to_string());
-                        }
-                    }
-                }
-                opts.env = Some(hm);
-            }
-        }
+        let opts = options_of(options.as_ref())?;
         synx_core::resolve(&mut result, &opts);
     }
     let shaped = synx_core::reshape_tool_output(&result.root, result.schema);
@@ -234,45 +241,45 @@ pub fn parse_tool(env: Env, text: String, options: Option<napi::JsObject>) -> Re
 }
 
 /// Convert a JS object back to a SYNX string.
-#[napi]
-pub fn stringify(env: Env, obj: JsUnknown) -> Result<String> {
-    let val = js_to_value(&env, obj, 0)?;
+#[napi(catch_unwind)]
+pub fn stringify(obj: JsUnknown) -> Result<String> {
+    let val = js_to_value(obj, 0)?;
     Ok(synx_core::Synx::stringify(&val))
 }
 
 /// Reformat a SYNX string into canonical form (sorted keys, normalized indentation).
-#[napi]
+#[napi(catch_unwind)]
 pub fn format(text: String) -> String {
     synx_core::Synx::format(&text)
 }
 
 /// Compile a SYNX string into compact binary .synxb format.
 /// If `resolved` is true, metadata/includes are stripped and values are resolved.
-#[napi]
+#[napi(catch_unwind)]
 pub fn compile(text: String, resolved: Option<bool>) -> Buffer {
     let data = synx_core::Synx::compile(&text, resolved.unwrap_or(false));
     Buffer::from(data)
 }
 
 /// Decompile a .synxb binary buffer back into a SYNX string.
-#[napi]
+#[napi(catch_unwind)]
 pub fn decompile(data: Buffer) -> Result<String> {
     synx_core::Synx::decompile(&data)
-        .map_err(|e| napi::Error::from_reason(e))
+        .map_err(napi::Error::from_reason)
 }
 
 /// Check whether a buffer starts with the .synxb magic bytes.
-#[napi]
+#[napi(catch_unwind)]
 pub fn is_synxb(data: Buffer) -> bool {
     synx_core::Synx::is_synxb(&data)
 }
 
 /// Structural diff between two parsed SYNX objects.
 /// Returns `{ added, removed, changed, unchanged }`.
-#[napi]
+#[napi(catch_unwind)]
 pub fn diff(env: Env, a: JsUnknown, b: JsUnknown) -> Result<JsUnknown> {
-    let val_a = js_to_value(&env, a, 0)?;
-    let val_b = js_to_value(&env, b, 0)?;
+    let val_a = js_to_value(a, 0)?;
+    let val_b = js_to_value(b, 0)?;
     let map_a = match val_a { Value::Object(m) => m, _ => synx_core::Map::default() };
     let map_b = match val_b { Value::Object(m) => m, _ => synx_core::Map::default() };
     let result = synx_core::Synx::diff(&map_a, &map_b);
@@ -281,7 +288,7 @@ pub fn diff(env: Env, a: JsUnknown, b: JsUnknown) -> Result<JsUnknown> {
 }
 
 /// Structural diff between two SYNX strings. Returns JSON.
-#[napi]
+#[napi(catch_unwind)]
 pub fn diff_json(text_a: String, text_b: String) -> String {
     let map_a = synx_core::Synx::parse(&text_a);
     let map_b = synx_core::Synx::parse(&text_b);

@@ -22,4 +22,4 @@ The CLI child process gets a minimal environment: `:env` in a document reads onl
 cd synx-mcp && npm install && node src/index.js
 ```
 
-See also [`docs/claude.md`](../../docs/claude.md).
+See also [`docs/anthropic/claude.md`](../../docs/anthropic/claude.md).

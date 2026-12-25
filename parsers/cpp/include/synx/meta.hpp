@@ -180,6 +180,15 @@ struct Constraints {
     }
 };
 
+/// Whether a marker of a chain is `:secret`.
+///
+/// safety: a chain runs to the first space, so in `key:secret[required] v` the
+/// marker is `secret[required]`, unknown by name, and the value was printed.
+inline bool names_secret(std::string_view marker) noexcept {
+    if (marker.compare(0, 6, "secret") != 0) return false;
+    return marker.size() == 6 || marker[6] == '[' || marker[6] == '(';
+}
+
 /// Metadata attached to a single key.
 struct Meta {
     std::vector<std::string> markers;
@@ -193,6 +202,22 @@ struct Meta {
             if (m == name) return true;
         }
         return false;
+    }
+
+    /// Whether the key asks for its value to be hidden.
+    bool is_secret() const noexcept {
+        for (const auto& m : markers) {
+            if (names_secret(m)) return true;
+        }
+        return false;
+    }
+
+    /// `:secret` and nothing else, a misplaced `[…]` aside: the chain gives the
+    /// key no value of its own.
+    bool is_only_secret() const noexcept {
+        if (markers.empty() || !names_secret(markers[0])) return false;
+        // why: the segments after `secret[enum` are pieces of the brackets.
+        return markers.size() == 1 || markers[0] != "secret";
     }
 
     int marker_index(std::string_view name) const noexcept {

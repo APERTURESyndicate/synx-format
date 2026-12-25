@@ -19,7 +19,7 @@ mod synxl;
 /// did not catch it. `from_str_radix` also took a sign (`"+f"`).
 fn hex_bytes(s: &str) -> Option<Vec<u8>> {
     let digits = s.as_bytes();
-    if digits.len() % 2 != 0 {
+    if !digits.len().is_multiple_of(2) {
         return None;
     }
     digits
@@ -34,7 +34,7 @@ fn hex_bytes(s: &str) -> Option<Vec<u8>> {
 
 fn decode_hex(s: &str) -> PyResult<Vec<u8>> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "hex string must have even length",
         ));
@@ -160,11 +160,11 @@ fn value_to_py(py: Python<'_>, val: &Value) -> Py<PyAny> {
 const MAX_PY_VALUE_DEPTH: usize = 128;
 
 /// Convert a Python object back to synx_core::Value.
-fn py_to_value(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Value> {
-    py_to_value_at(py, obj, 0)
+fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
+    py_to_value_at(obj, 0)
 }
 
-fn py_to_value_at(py: Python<'_>, obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<Value> {
+fn py_to_value_at(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<Value> {
     if depth > MAX_PY_VALUE_DEPTH {
         // A cycle reaches this too: it has no bottom, so it hits the cap. The
         // alternative is a stack overflow, which on Windows kills the process
@@ -195,7 +195,7 @@ fn py_to_value_at(py: Python<'_>, obj: &Bound<'_, PyAny>, depth: usize) -> PyRes
     } else if let Ok(list) = obj.cast::<PyList>() {
         let mut arr = Vec::new();
         for item in list.iter() {
-            arr.push(py_to_value_at(py, &item, depth + 1)?);
+            arr.push(py_to_value_at(&item, depth + 1)?);
         }
         Ok(Value::Array(arr))
     } else if let Ok(tuple) = obj.cast::<pyo3::types::PyTuple>() {
@@ -203,14 +203,14 @@ fn py_to_value_at(py: Python<'_>, obj: &Bound<'_, PyAny>, depth: usize) -> PyRes
         // would have stringified it to `(1, 2, 3)`.
         let mut arr = Vec::new();
         for item in tuple.iter() {
-            arr.push(py_to_value_at(py, &item, depth + 1)?);
+            arr.push(py_to_value_at(&item, depth + 1)?);
         }
         Ok(Value::Array(arr))
     } else if let Ok(dict) = obj.cast::<PyDict>() {
         let mut map = synx_core::Map::default();
         for (k, v) in dict.iter() {
             let key: String = k.extract()?;
-            map.insert(key, py_to_value_at(py, &v, depth + 1)?);
+            map.insert(key, py_to_value_at(&v, depth + 1)?);
         }
         Ok(Value::Object(map))
     } else {
@@ -304,7 +304,7 @@ fn compile_hex(text: &str, resolved: bool) -> PyResult<String> {
 fn decompile_hex(hex: &str) -> PyResult<String> {
     let raw = decode_hex(hex)?;
     synx_core::Synx::decompile(&raw)
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e))
+        .map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
 /// True if decoding the **hex prefix** (up to 16 hex chars → 8 bytes) yields a `.synxb` magic header.
@@ -365,8 +365,8 @@ fn parse_tool(
 
 /// Convert a Python dict/list/value back to a SYNX string.
 #[pyfunction]
-fn stringify(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<String> {
-    let val = py_to_value(py, obj)?;
+fn stringify(obj: &Bound<'_, PyAny>) -> PyResult<String> {
+    let val = py_to_value(obj)?;
     Ok(synx_core::Synx::stringify(&val))
 }
 
@@ -388,7 +388,7 @@ fn compile(text: &str, resolved: bool) -> PyResult<Vec<u8>> {
 #[pyfunction]
 fn decompile(data: &[u8]) -> PyResult<String> {
     synx_core::Synx::decompile(data)
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e))
+        .map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
 /// Check whether bytes start with the .synxb magic header.
@@ -414,8 +414,8 @@ fn to_prompt_block(text: &str, label: &str) -> PyResult<String> {
 /// Returns `{ "added": {...}, "removed": {...}, "changed": {...}, "unchanged": [...] }`.
 #[pyfunction]
 fn diff(py: Python<'_>, a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-    let val_a = py_to_value(py, a)?;
-    let val_b = py_to_value(py, b)?;
+    let val_a = py_to_value(a)?;
+    let val_b = py_to_value(b)?;
     let map_a = match val_a { Value::Object(m) => m, _ => synx_core::Map::default() };
     let map_b = match val_b { Value::Object(m) => m, _ => synx_core::Map::default() };
     let result = synx_core::Synx::diff(&map_a, &map_b);
@@ -444,23 +444,32 @@ fn load(py: Python<'_>, file_path: &str) -> PyResult<Py<PyAny>> {
 
 /// Load, parse and resolve a .synx file with !active engine. Returns a Python dict.
 #[pyfunction]
-#[pyo3(signature = (file_path, base_path=None))]
-fn load_active(py: Python<'_>, file_path: &str, base_path: Option<&str>) -> PyResult<Py<PyAny>> {
+#[pyo3(signature = (file_path, base_path=None, env=None))]
+fn load_active(
+    py: Python<'_>,
+    file_path: &str,
+    base_path: Option<&str>,
+    env: Option<std::collections::HashMap<String, String>>,
+) -> PyResult<Py<PyAny>> {
     let text = std::fs::read_to_string(file_path)
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(e.to_string()))?;
-    let mut opts = synx_core::Options::default();
-    opts.base_path = Some(match base_path {
-        Some(bp) => bp.to_string(),
-        None => base_dir_of(file_path),
-    });
+    let opts = synx_core::Options {
+        base_path: Some(match base_path {
+            Some(bp) => bp.to_string(),
+            None => base_dir_of(file_path),
+        }),
+        // `:env` reads the process environment unless a mapping is given.
+        env,
+        ..Default::default()
+    };
     let map = synx_core::Synx::parse_active(&text, &opts);
     Ok(value_to_py(py, &Value::Object(map)))
 }
 
 /// Serialize a Python dict and save to a .synx file.
 #[pyfunction]
-fn save(py: Python<'_>, file_path: &str, obj: &Bound<'_, PyAny>) -> PyResult<()> {
-    let val = py_to_value(py, obj)?;
+fn save(file_path: &str, obj: &Bound<'_, PyAny>) -> PyResult<()> {
+    let val = py_to_value(obj)?;
     let text = synx_core::Synx::stringify(&val);
     std::fs::write(file_path, text)
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(e.to_string()))

@@ -12,6 +12,7 @@
   "bin": {
     "synx-context": "./src/cli.js"
   },
+  "files": ["src", "README.md", "LICENSE"],
   "keywords": ["synx", "langchain", "llm", "prompt", "tokens"],
   "license": "MIT",
   "repository": {

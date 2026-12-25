@@ -194,7 +194,7 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
         }
     }
     let bytes = s.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if bytes.len() & 1 == 1 {
         return Err("odd-length hex string".to_string());
     }
     bytes

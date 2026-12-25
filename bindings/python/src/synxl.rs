@@ -655,7 +655,7 @@ fn synxl_write(
     let mut order: Vec<String> = Vec::new();
     for item in records.try_iter()? {
         let item = item?;
-        let value = py_to_value(py, &item)?;
+        let value = py_to_value(&item)?;
         let map = match &value {
             Value::Object(map) => map,
             _ => return Err(PyTypeError::new_err("each SYNXL record must be a mapping")),

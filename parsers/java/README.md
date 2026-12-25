@@ -2,7 +2,7 @@
 
 `parsers/java` is the **native** SYNX parser for the JVM, written in pure Java 17.
 No FFI to the Rust `synx-core` crate, no `synx-c` cdylib at runtime. Implements
-**SYNX 3.8.0** as `crates/synx-core` does it: parse, `!active` resolution,
+**SYNX 3.8.1** as `crates/synx-core` does it: parse, `!active` resolution,
 `.synxb`, canonical JSON, stringify, diff, format and `!tool` give the
 reference's output byte for byte (`ConformanceTest` replays
 `tests/conformance`).
@@ -21,13 +21,13 @@ Targets:
 | Tests | JUnit 5 |
 | Public deps | None (only `java.base`, `java.util.zip`) |
 | Wire-compat with Rust | yes (canonical JSON, `.synxb` payload) |
-| Version | `Synx.VERSION` = `3.8.0` |
+| Version | `Synx.VERSION` = `3.8.1` |
 
 ## Quick start
 
 ```bash
 mvn -f parsers/java/pom.xml test
-mvn -f parsers/java/pom.xml package  # builds target/synx-3.8.0.jar
+mvn -f parsers/java/pom.xml package  # builds target/synx-3.8.1.jar
 ```
 
 Maven coordinate:
@@ -36,7 +36,7 @@ Maven coordinate:
 <dependency>
     <groupId>com.aperturesyndicate</groupId>
     <artifactId>synx</artifactId>
-    <version>3.8.0</version>
+    <version>3.8.1</version>
 </dependency>
 ```
 

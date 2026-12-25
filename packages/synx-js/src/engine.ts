@@ -13,7 +13,7 @@ import type { SynxObject, SynxValue, SynxConstraints, SynxMeta, SynxMetaMap, Syn
 import {
   parseData, parseI64, metaMapOf, setMetaMap, newMetaMap, keyOrderOf, setKeyOrder, keysOf, isIndexKey,
   trimSpace, isUnicodeSpaceCode, utf8Length, decodeUtf8, finiteDecimal, floatKind, FLOAT_DECIMAL,
-  noteIntegralFloat, isIntegralFloat, copyIntegralFloats, scalarLength, expandExponent, compareUnicodeScalar, SynxError,
+  noteIntegralFloat, isIntegralFloat, copyIntegralFloats, castTyped, namesSecret, itemMetaOf, copyItemMeta, scalarLength, expandExponent, compareUnicodeScalar, SynxError,
 } from './parser';
 
 // Lazy-loaded Node.js modules (not available in browser)
@@ -83,18 +83,19 @@ const IS_WINDOWS = typeof process !== 'undefined' && process.platform === 'win32
  * Ensure a file path stays inside the base directory (path jail).
  *
  * spec: a port of `jail_path` in synx-core, step for step, so both refuse the
- * same path with the same words on every platform.
+ * same path with the same words on every platform. A refusal quotes `shown`,
+ * which is `[SECRET]` for a path under `:secret`.
  */
-function jailPath(base: string, filePath: string): string {
+function jailPath(base: string, filePath: string, shown: string = filePath): string {
   if (!pathModule) throw new Error('path module not available');
   // Always check leading "/" or "\" first so the message is portable: POSIX
   // absolute paths and Windows rooted paths both produce the same string.
   const first = filePath.charCodeAt(0);
   if (first === 0x2f /* slash */ || first === 0x5c /* backslash */) {
-    throw new Error(`SECURITY: rooted paths are not allowed: '${filePath}'`);
+    throw new Error(`SECURITY: rooted paths are not allowed: '${shown}'`);
   }
   if (pathModule.isAbsolute(filePath)) {
-    throw new Error(`SECURITY: absolute paths are not allowed: '${filePath}'`);
+    throw new Error(`SECURITY: absolute paths are not allowed: '${shown}'`);
   }
   const baseDir = base === '' ? '.' : base;
   if (!fs) {
@@ -102,7 +103,7 @@ function jailPath(base: string, filePath: string): string {
     const lexicalBase = pathModule.resolve(baseDir);
     const target = pathModule.resolve(lexicalBase, filePath);
     if (!isInside(target, lexicalBase)) {
-      throw new Error(`SECURITY: path escapes base directory: '${filePath}'`);
+      throw new Error(`SECURITY: path escapes base directory: '${shown}'`);
     }
     return target;
   }
@@ -127,15 +128,15 @@ function jailPath(base: string, filePath: string): string {
     // path would lead: a `..` segment is refused, judged by the path as the
     // document wrote it.
     if (hasParentSegment(filePath)) {
-      throw new Error(`SECURITY: path traversal detected: '${filePath}'`);
+      throw new Error(`SECURITY: path traversal detected: '${shown}'`);
     }
     if (driveRelative || !isInside(joined, realBase)) {
-      throw new Error(`SECURITY: path escapes base directory: '${filePath}'`);
+      throw new Error(`SECURITY: path escapes base directory: '${shown}'`);
     }
     return joined;
   }
   if (!isInside(real, realBase)) {
-    throw new Error(`SECURITY: path escapes base directory: '${filePath}'`);
+    throw new Error(`SECURITY: path escapes base directory: '${shown}'`);
   }
   return real;
 }
@@ -404,7 +405,7 @@ function markerBits(markers: string[]): number {
       case 'ref': bits |= MK_REF; break;
       case 'replace': bits |= MK_REPLACE; break;
       case 'round': bits |= MK_ROUND; break;
-      case 'secret': bits |= MK_SECRET; break;
+      default: if (namesSecret(markers[i])) bits |= MK_SECRET; break;
       case 'sort': bits |= MK_SORT; break;
       case 'spam': bits |= MK_SPAM; break;
       case 'split': bits |= MK_SPLIT; break;
@@ -437,6 +438,9 @@ interface Scope {
   preresolved: Map<string, { path: string; root: SynxObject }> | null;
   /** What the keys under `:secret` held before the pre-pass masked them. */
   originals: Map<SynxObject, Map<string, SynxValue>>;
+  /** How many groups under `:secret` are open: everything in them is secret,
+   *  so no error there quotes a value or a path. */
+  inSecret: number;
   /** Root keys whole-word `:calc` substitution has to try (see `isCalcSpecialKey`). */
   rootSpecial: string[] | null;
   /** The same for the object being resolved at each depth, found on its first `:calc`. */
@@ -486,6 +490,7 @@ function resolveDocument(root: SynxObject, options: SynxOptions): void {
     includes: new Map<string, SynxObject>(),
     preresolved: null,
     originals: new Map<SynxObject, Map<string, SynxValue>>(),
+    inSecret: (options as any)._inSecret === true ? 1 : 0,
     rootSpecial: null,
     specialOf: [],
     special: [],
@@ -512,7 +517,7 @@ function resolveDocument(root: SynxObject, options: SynxOptions): void {
         checkFileSize(fullPath);
         includeEnter(fullPath, file);
         try {
-          doc = resolveIncluded(readBudgeted(fullPath, file), fullPath, scope);
+          doc = resolveIncluded(readBudgeted(fullPath, file), fullPath, scope, (bitsOf(meta) & MK_SECRET) !== 0);
         } finally {
           INCLUDE_CHAIN.pop();
         }
@@ -520,7 +525,13 @@ function resolveDocument(root: SynxObject, options: SynxOptions): void {
         continue; // The marker reports it on the key's own turn.
       }
       (scope.preresolved ??= new Map()).set(key, { path: file, root: doc });
-      if (!scope.includes.has(key)) scope.includes.set(key, doc);
+      if (!scope.includes.has(key)) {
+        // safety: `{name:key}` reads this copy. Under `:secret` it is masked
+        // like the one the key itself is given — `db:secret:include` handed
+        // `{password:db}` the password.
+        const secret = (bitsOf(meta) & MK_SECRET) !== 0 || scope.inSecret > 0;
+        scope.includes.set(key, secret ? maskSecretValue(cloneValue(doc)) as SynxObject : doc);
+      }
     }
   }
 
@@ -562,7 +573,7 @@ function resolveDocument(root: SynxObject, options: SynxOptions): void {
   // (`validate_field_constraints`), and finally `(type)` hints against the
   // resolved value.
   if (constraintRegistry.size > 0 || typeRegistry.size > 0) {
-    validateFields(root, constraintRegistry, typeRegistry, 0);
+    validateFields(root, constraintRegistry, typeRegistry, 0, scope.inSecret > 0);
   }
 }
 
@@ -604,6 +615,8 @@ function resolveObject(scope: Scope, obj: SynxObject, depth: number, path: strin
       // Secrets nested in it stay masked until their own turn.
       if (value !== null && typeof value === 'object') maskSecretSubtree(value, scope.originals, depth + 1);
     }
+    const hidden = mask !== null && value !== null && typeof value === 'object';
+    if (hidden) scope.inSecret++;
 
     if (value !== null && typeof value === 'object') {
       if (Array.isArray(value)) {
@@ -619,6 +632,7 @@ function resolveObject(scope: Scope, obj: SynxObject, depth: number, path: strin
         resolveObject(scope, value as SynxObject, depth + 1, path ? `${path}.${key}` : key);
       }
     }
+    if (hidden) scope.inSecret--;
 
     if (metaMap === undefined) continue;
     const meta = metaMap.get(key);
@@ -668,11 +682,11 @@ function applyMarkers(
   if ((mb & MK_RANDOM) !== 0 && markRandom(obj, key, meta)) return;
   if ((mb & MK_REF) !== 0) markRef(scope, obj, key, markers, mb, depth);
   if ((mb & MK_I18N) !== 0) markI18n(scope, obj, key, markers);
-  if ((mb & MK_CALC) !== 0 && markCalc(scope, obj, key, depth)) return;
+  if ((mb & MK_CALC) !== 0 && markCalc(scope, obj, key, mb, depth)) return;
   if ((mb & MK_ALIAS) !== 0) markAlias(scope, obj, key, depth, path);
   if ((mb & MK_UNIQUE) !== 0) markUnique(obj, key);
   if ((mb & MK_GEO) !== 0) markGeo(scope, obj, key);
-  if ((mb & MK_SPLIT) !== 0) markSplit(obj, key, markers);
+  if ((mb & MK_SPLIT) !== 0) markSplit(obj, key, markers, mb);
   if ((mb & MK_JOIN) !== 0) markJoin(obj, key, markers);
   if ((mb & MK_DEFAULT) !== 0 && (mb & MK_ENV) === 0) markDefault(obj, key, meta, mb);
   if ((mb & MK_CLAMP) !== 0) markClamp(obj, key, markers);
@@ -685,7 +699,7 @@ function applyMarkers(
   if ((mb & MK_FALLBACK) !== 0) markFallback(scope, obj, key, markers);
   if ((mb & MK_ONCE) !== 0) markOnce(scope, obj, key, markers);
   if ((mb & MK_VERSION) !== 0) markVersion(obj, key, markers);
-  if ((mb & MK_WATCH) !== 0 && markWatch(scope, obj, key, markers, depth)) return;
+  if ((mb & MK_WATCH) !== 0 && markWatch(scope, obj, key, meta, depth)) return;
 
   // ── :secret ──
   // Last of the markers that produce the value, so whatever they resolved is
@@ -706,7 +720,7 @@ function applyMarkers(
   // Metadata-only markers. Recognized (no error), value passes through.
 
   // ── Constraint validation (always last, after all markers resolved) ──
-  if (meta.constraints) validateConstraints(obj, key, meta.constraints);
+  if (meta.constraints) validateConstraints(obj, key, meta.constraints, scope.inSecret > 0);
 }
 
 // ─── Markers ──────────────────────────────────────────────
@@ -727,12 +741,29 @@ function markSpam(scope: Scope, obj: SynxObject, key: string, markers: string[],
     const seconds = parseUnsigned(markers[idx + 2]) === null ? '1' : unsignedDigits(markers[idx + 2]);
     // safety: the error names the target, and under `:secret` the target is
     // the secret — the key's own turn has it in the clear (B-088).
-    obj[key] = `SPAM_ERR: '${(mb & MK_SECRET) !== 0 ? '[SECRET]' : target}' exceeded ${calls} calls per ${seconds}s`;
+    obj[key] = `SPAM_ERR: '${isSecretKey(scope, mb) ? '[SECRET]' : target}' exceeded ${calls} calls per ${seconds}s`;
     return true;
   }
   const found = lookup(scope.root, obj, target);
   if (found !== undefined) placeCopy(obj, key, found, depth);
   return false;
+}
+
+/** Whether an error of this key must quote nothing: the key, or a group it stands in, is `:secret`. */
+function isSecretKey(scope: Scope, mb: number): boolean {
+  return scope.inSecret > 0 || (mb & MK_SECRET) !== 0;
+}
+
+/**
+ * The error `:calc` leaves. What it quotes is a piece of the expression, which
+ * under `:secret` is the value — `calc_error` in synx-core.
+ */
+function calcError(message: string, secret: boolean): string {
+  const open = message.indexOf("'");
+  const close = message.lastIndexOf("'");
+  return secret && open !== -1 && open < close
+    ? `CALC_ERR: ${message.slice(0, open + 1)}[SECRET]${message.slice(close)}`
+    : `CALC_ERR: ${message}`;
 }
 
 /** `:include` / `:import` — the document of another file in place of its path. */
@@ -747,7 +778,10 @@ function markInclude(scope: Scope, obj: SynxObject, key: string, mb: number, dep
     obj[key] = `INCLUDE_ERR: max include depth (${scope.maxIncludeDepth}) exceeded`;
     return;
   }
-  const secret = (mb & MK_SECRET) !== 0;
+  const secret = isSecretKey(scope, mb);
+  // safety: under `:secret` the value is hidden whatever it is used for, and
+  // an error quoting it as a path was the one place that printed it.
+  const shown = secret ? '[SECRET]' : file;
   if (obj === scope.root && scope.preresolved !== null) {
     // perf: the pre-pass has resolved this file already. Each level used to
     // resolve it twice, so a chain of includes cost 2^depth resolutions.
@@ -758,18 +792,18 @@ function markInclude(scope: Scope, obj: SynxObject, key: string, mb: number, dep
     }
   }
   try {
-    const fullPath = jailPath(scope.basePath, file);
+    const fullPath = jailPath(scope.basePath, file, shown);
     checkFileSize(fullPath);
-    includeEnter(fullPath, file);
+    includeEnter(fullPath, shown);
     let included: SynxObject;
     try {
-      included = resolveIncluded(readBudgeted(fullPath, file), fullPath, scope);
+      included = resolveIncluded(readBudgeted(fullPath, shown), fullPath, scope, secret);
     } finally {
       INCLUDE_CHAIN.pop();
     }
     obj[key] = placedDocument(included, depth, secret);
   } catch (e: any) {
-    obj[key] = `INCLUDE_ERR: ${fmtIoErr(e, file)}`;
+    obj[key] = `INCLUDE_ERR: ${fmtIoErr(e, shown)}`;
   }
 }
 
@@ -786,7 +820,14 @@ function markEnv(scope: Scope, obj: SynxObject, key: string, meta: SynxMeta, mb:
   const asString = wantsString(meta);
   const secret = (mb & MK_SECRET) !== 0;
   if (text !== undefined && text !== '') {
-    placeExternal(obj, key, text, asString, secret, markers);
+    // safety: a copy like any other. 100 000 keys that read one variable of
+    // 8 KB made 780 MB out of a document of 1.2 MB.
+    if (chargeExpansion(utf8Length(text))) {
+      placeExternal(obj, key, text, asString, secret, markers);
+    } else {
+      obj[key] = LIMIT_ERR;
+      noteIntegralFloat(obj, key, false);
+    }
     return;
   }
   const di = markers.indexOf('default');
@@ -834,7 +875,7 @@ function markRef(scope: Scope, obj: SynxObject, key: string, markers: string[], 
   } catch (e: any) {
     // spec: an error, as in synx-core — the value used to stay as resolved,
     // so `:ref:calc:/0` passed for a number.
-    obj[key] = `CALC_ERR: ${e.message}`;
+    obj[key] = calcError(e.message, isSecretKey(scope, mb));
   }
 }
 
@@ -883,7 +924,7 @@ function pick(obj: SynxObject, first: string, second: string): SynxValue {
 }
 
 /** `:calc` — arithmetic over the numbers of this object and of the root. `true` on an error that ends the key. */
-function markCalc(scope: Scope, obj: SynxObject, key: string, depth: number): boolean {
+function markCalc(scope: Scope, obj: SynxObject, key: string, mb: number, depth: number): boolean {
   const expr = obj[key];
   if (typeof expr !== 'string') return false;
   const bytes = expr.length * 3 <= MAX_CALC_EXPR_LEN ? 0 : utf8Length(expr);
@@ -905,7 +946,7 @@ function markCalc(scope: Scope, obj: SynxObject, key: string, depth: number): bo
     obj[key] = calcValue(safeCalc(resolved));
     noteIntegralFloat(obj, key, false);
   } catch (e: any) {
-    obj[key] = `CALC_ERR: ${e.message}`;
+    obj[key] = calcError(e.message, isSecretKey(scope, mb));
   }
   return false;
 }
@@ -987,18 +1028,49 @@ function markGeo(scope: Scope, obj: SynxObject, key: string): void {
   obj[key] = space === -1 ? first : trimSpace((first as string).substring(space + 1));
 }
 
-function markSplit(obj: SynxObject, key: string, markers: string[]): void {
-  const text = obj[key];
-  if (typeof text !== 'string') return;
+/** The items `:split` in this chain makes of a text. */
+function splitPieces(text: string, markers: string[]): string[] {
   const idx = markers.indexOf('split');
   const sep = idx + 1 < markers.length ? delimiterFromKeyword(markers[idx + 1]) : ',';
-  const out: SynxValue[] = [];
+  const pieces: string[] = [];
   // An empty delimiter splits into characters, not into halves of them.
   for (const part of sep === '' ? Array.from(text) : text.split(sep)) {
     const piece = trimSpace(part);
-    if (piece !== '') out.push(castPrimitive(piece));
+    if (piece !== '') pieces.push(piece);
   }
-  obj[key] = out;
+  return pieces;
+}
+
+/**
+ * What the items of a copied `key:split` text will cost against the budget.
+ *
+ * The text may be one of a list or a group that `:random`, `:geo` or `:i18n`
+ * picks from first, or a default in the chain itself: the longest counts.
+ */
+function splitCost(value: SynxValue, meta: SynxMeta): number {
+  if (!meta.markers.includes('split')) return 0;
+  const mostPieces = (v: SynxValue): number => {
+    if (typeof v === 'string') return splitPieces(v, meta.markers).length;
+    if (v === null || typeof v !== 'object') return 0;
+    let most = 0;
+    for (const item of Array.isArray(v) ? v : Object.values(v as SynxObject)) most = Math.max(most, mostPieces(item));
+    return most;
+  };
+  let most = mostPieces(value);
+  for (const text of meta.markers) most = Math.max(most, mostPieces(text));
+  return most * VALUE_COST;
+}
+
+function markSplit(obj: SynxObject, key: string, markers: string[], mb: number): void {
+  const text = obj[key];
+  if (typeof text !== 'string') return;
+  const pieces = splitPieces(text, markers);
+  // safety: a text that was copied here is charged by its length, and each
+  // byte of `x,x,x` becomes a value many times its size: `k:ref:split big` on
+  // 10 000 lines took 2 GB. A text that stands in the document is not charged,
+  // as nothing repeats it; one that `:inherit` copied was charged there.
+  const copied = (mb & (MK_ENV | MK_REF | MK_ALIAS | MK_SPAM)) !== 0;
+  obj[key] = copied && !chargeExpansion(pieces.length * VALUE_COST) ? LIMIT_ERR : pieces.map(piece => castPrimitive(piece));
 }
 
 function markJoin(obj: SynxObject, key: string, markers: string[]): void {
@@ -1212,7 +1284,8 @@ function markVersion(obj: SynxObject, key: string, markers: string[]): void {
 }
 
 /** `key:watch[:KEY_PATH] ./file` — the file, or one value of it, read at parse time. `true` on a refusal. */
-function markWatch(scope: Scope, obj: SynxObject, key: string, markers: string[], depth: number): boolean {
+function markWatch(scope: Scope, obj: SynxObject, key: string, meta: SynxMeta, depth: number): boolean {
+  const markers = meta.markers;
   const file = obj[key];
   if (typeof file !== 'string') return false;
   if (!fs || !pathModule) {
@@ -1223,16 +1296,17 @@ function markWatch(scope: Scope, obj: SynxObject, key: string, markers: string[]
     obj[key] = `WATCH_ERR: max include depth (${scope.maxIncludeDepth}) exceeded`;
     return true;
   }
+  const shown = isSecretKey(scope, bitsOf(meta)) ? '[SECRET]' : file;
   let fullPath: string;
   try {
-    fullPath = jailPath(scope.basePath, file);
+    fullPath = jailPath(scope.basePath, file, shown);
     checkFileSize(fullPath);
   } catch (e: any) {
-    obj[key] = `WATCH_ERR: ${fmtIoErr(e, file)}`;
+    obj[key] = `WATCH_ERR: ${fmtIoErr(e, shown)}`;
     return true;
   }
   try {
-    const content = readBudgeted(fullPath, file);
+    const content = readBudgeted(fullPath, shown);
     const keyPath = markers[markers.indexOf('watch') + 1];
     const value = keyPath !== undefined
       ? extractFromFileContent(content, keyPath, pathModule.extname(fullPath).slice(1))
@@ -1240,7 +1314,7 @@ function markWatch(scope: Scope, obj: SynxObject, key: string, markers: string[]
     obj[key] = placedDocument(value, depth, false);
     noteIntegralFloat(obj, key, keyPath !== undefined && typeof value === 'number' && foundIsFloat());
   } catch (e: any) {
-    obj[key] = `WATCH_ERR: ${fmtIoErr(e, file)}`;
+    obj[key] = `WATCH_ERR: ${fmtIoErr(e, shown)}`;
   }
   return false;
 }
@@ -1260,6 +1334,7 @@ function cloneValue<T extends SynxValue>(v: T): T {
   if (Array.isArray(v)) {
     const out = new Array<SynxValue>(v.length);
     for (let i = 0; i < v.length; i++) out[i] = cloneValue(v[i]);
+    copyItemMeta(v, out);
     return out as T;
   }
   const src = v as SynxObject;
@@ -1403,7 +1478,7 @@ function placedDocument(value: SynxValue, depth: number, secret: boolean): SynxV
  * An absent value (null) stays null — wrapping it made the secret the text
  * "null", which `[required]` read as a present value — an existing secret is
  * kept, and an engine error stays readable: `:secret:watch missing.txt` is a
- * failure to report, not a value to hide.
+ * failure to report, and it quotes nothing that was under `:secret`.
  */
 function maskSecretValue(v: SynxValue | undefined): SynxValue {
   if (v === null || v === undefined) return null;
@@ -1431,9 +1506,12 @@ function maskSecretValue(v: SynxValue | undefined): SynxValue {
  * A group under `:secret` was not masked at all. Now nothing waits in the
  * clear.
  */
-function maskSecretLiterals(obj: SynxObject, originals: Map<SynxObject, Map<string, SynxValue>>, depth: number): void {
+function maskSecretLiterals(
+  obj: SynxObject, originals: Map<SynxObject, Map<string, SynxValue>>, depth: number, inItem = false,
+): void {
   if (depth > MAX_RESOLVE_DEPTH) return;
   const metaMap = metaMapOf(obj);
+  if (inItem && metaMap !== undefined) spreadItemSecret(obj, metaMap);
   if (metaMap !== undefined) {
     for (const [key, meta] of metaMap) {
       if ((bitsOf(meta) & MK_SECRET) === 0 || !hasOwn.call(obj, key)) continue;
@@ -1450,7 +1528,49 @@ function maskSecretLiterals(obj: SynxObject, originals: Map<SynxObject, Map<stri
   }
   for (const k of Object.keys(obj)) {
     const child = obj[k];
-    if (child !== null && typeof child === 'object') maskSecretSubtree(child, originals, depth + 1);
+    if (child !== null && typeof child === 'object') maskSecretSubtree(child, originals, depth + 1, inItem);
+  }
+}
+
+/**
+ * Whether a chain is `:secret` and nothing else, a misplaced `[…]` aside: it
+ * gives the key no value of its own.
+ */
+function isOnlySecret(markers: string[]): boolean {
+  if (markers.length === 1) return namesSecret(markers[0]);
+  // The segments after `secret[enum` are pieces of the brackets.
+  return markers.length > 1 && markers[0] !== 'secret' && namesSecret(markers[0]);
+}
+
+/**
+ * Hide what an item `- db:secret` holds — `spread_item_secrets` in synx-core.
+ *
+ * safety: every line under the dash belongs to the item, so in `- db:secret` /
+ * `    pass hunter2` the marker has nothing to hide — `db` is an empty group —
+ * and `pass`, written as if it were in `db`, was printed. Each key of such an
+ * item is given the marker itself, first in its chain.
+ */
+function spreadItemSecret(obj: SynxObject, metaMap: SynxMetaMap): void {
+  const keys = keysOf(obj);
+  if (keys.length === 0) return;
+  const head = metaMap.get(keys[0]);
+  const opens = obj[keys[0]];
+  if (head === undefined || !isOnlySecret(head.markers)) return;
+  // `- db(int):secret` opens the item as `- db:secret` does: the hint casts
+  // the absent value, and what it makes of it is not a value of the line's.
+  const empty = opens === ''
+    || (isPlainObject(opens) && !(opens instanceof SynxSecret) && Object.keys(opens as object).length === 0);
+  if (!empty && (head.typeHint === undefined || opens !== castTyped('', head.typeHint, false))) return;
+  for (let i = 1; i < keys.length; i++) {
+    const m = metaMap.get(keys[i]);
+    if (m !== undefined && m.markers.some(namesSecret)) continue;
+    metaMap.set(keys[i], {
+      markers: m === undefined ? ['secret'] : ['secret', ...m.markers],
+      args: m === undefined ? undefined : m.args,
+      constraints: m === undefined ? undefined : m.constraints,
+      typeHint: m === undefined ? undefined : m.typeHint,
+      bits: 0,
+    });
   }
 }
 
@@ -1476,13 +1596,26 @@ function variableNameMask(name: string): SynxValue {
 }
 
 /** `maskSecretLiterals` for a group or for the groups of a list. */
-function maskSecretSubtree(child: SynxValue, originals: Map<SynxObject, Map<string, SynxValue>>, depth: number): void {
+function maskSecretSubtree(
+  child: SynxValue, originals: Map<SynxObject, Map<string, SynxValue>>, depth: number, inItem = false,
+): void {
   if (Array.isArray(child)) {
     for (const item of child) {
-      if (isPlainObject(item)) maskSecretLiterals(item as SynxObject, originals, depth);
+      if (isPlainObject(item)) maskSecretLiterals(item as SynxObject, originals, depth, true);
+    }
+    // `- token:secret hunter2` is a text and has no turn of its own: it is
+    // masked here and stays so.
+    const records = itemMetaOf(child);
+    if (records !== undefined) {
+      for (const [i, map] of records) {
+        if (typeof child[i] !== 'string') continue;
+        for (const meta of map.values()) {
+          if (meta.markers.some(namesSecret)) child[i] = maskSecretValue(child[i]);
+        }
+      }
     }
   } else if (isPlainObject(child)) {
-    maskSecretLiterals(child as SynxObject, originals, depth);
+    maskSecretLiterals(child as SynxObject, originals, depth, inItem);
   }
 }
 
@@ -1630,7 +1763,9 @@ function applyInheritance(root: SynxObject): void {
         if (m) mergedMeta.set(k, m);
         continue;
       }
-      if (m !== undefined && !chargeExpansion(metaCost(k, m))) {
+      // safety: with its `:split` the text becomes many values in every child:
+      // 3 000 of them took 1 GB for 4 096 items.
+      if (m !== undefined && !chargeExpansion(metaCost(k, m) + splitCost(merged[k], m))) {
         withinBudget = false;
         break;
       }
@@ -1717,7 +1852,7 @@ function nestedDeclarationCost(value: SynxValue, pathBytes: number): number {
   const metaMap = metaMapOf(obj);
   if (metaMap !== undefined && metaMap.size > 0) {
     cost += VALUE_COST + pathBytes;
-    for (const [k, meta] of metaMap) cost += metaCost(k, meta);
+    for (const [k, meta] of metaMap) cost += metaCost(k, meta) + splitCost(obj[k], meta);
   }
   for (const k of Object.keys(obj)) {
     const child = obj[k];
@@ -1729,7 +1864,11 @@ function nestedDeclarationCost(value: SynxValue, pathBytes: number): number {
 /** Deep copy of a parsed subtree, its declarations included. */
 function cloneTree(v: SynxValue): SynxValue {
   if (v === null || typeof v !== 'object' || v instanceof SynxSecret) return v;
-  if (Array.isArray(v)) return v.map(cloneTree);
+  if (Array.isArray(v)) {
+    const list = v.map(cloneTree);
+    copyItemMeta(v, list);
+    return list;
+  }
   const src = v as SynxObject;
   const out: SynxObject = {};
   for (const k of Object.keys(src)) setOwn(out, k, cloneTree(src[k]));
@@ -1901,7 +2040,7 @@ function loadIncludes(directives: SynxInclude[], scope: Scope): void {
  * stayed, and its own `!include` lines were never loaded. synx-core resolves
  * it standalone.
  */
-function resolveIncluded(text: string, fullPath: string, scope: Scope): SynxObject {
+function resolveIncluded(text: string, fullPath: string, scope: Scope, secret = false): SynxObject {
   // Its fields are checked against the types of the document that includes it.
   const parsed = parseData(text, INCLUDED);
   if (parsed.mode === 'active') {
@@ -1910,6 +2049,9 @@ function resolveIncluded(text: string, fullPath: string, scope: Scope): SynxObje
       basePath: pathModule!.dirname(fullPath),
       _includeDepth: scope.includeDepth + 1,
       _includes: parsed.includes,
+      // safety: a document included under `:secret` is secret in every value,
+      // so an error in it quotes none of them.
+      _inSecret: secret || scope.inSecret > 0,
     } as any);
   }
   return parsed.root;
@@ -1969,6 +2111,7 @@ function validateFields(
   constraints: Map<string, SynxConstraints>,
   types: Map<string, string>,
   depth: number,
+  inSecret: boolean,
 ): void {
   if (depth > MAX_RESOLVE_DEPTH) return;
   for (const key of Object.keys(obj)) {
@@ -1979,7 +2122,7 @@ function validateFields(
       // error string's own length would be checked against min/max.
       const errored = typeof current === 'string'
         && (current.startsWith('CONSTRAINT_ERR:') || current.startsWith('TYPE_ERR:'));
-      if (!errored) validateConstraints(obj, key, c);
+      if (!errored) validateConstraints(obj, key, c, inSecret);
     }
     const expected = types.get(key);
     if (expected !== undefined && !valueMatchesType(obj, key, expected)) {
@@ -1988,8 +2131,8 @@ function validateFields(
     const child = obj[key];
     if (child === null || typeof child !== 'object') continue;
     if (Array.isArray(child)) {
-      for (const item of child) if (isPlainObject(item)) validateFields(item as SynxObject, constraints, types, depth + 1);
-    } else if (!(child instanceof SynxSecret)) validateFields(child as SynxObject, constraints, types, depth + 1);
+      for (const item of child) if (isPlainObject(item)) validateFields(item as SynxObject, constraints, types, depth + 1, inSecret);
+    } else if (!(child instanceof SynxSecret)) validateFields(child as SynxObject, constraints, types, depth + 1, inSecret);
   }
 }
 
@@ -2034,7 +2177,7 @@ function valueTypeName(obj: SynxObject, key: string): string {
 
 // ─── Constraint enforcement ───────────────────────────────────────────────
 
-function validateConstraints(obj: SynxObject, key: string, c: SynxConstraints): void {
+function validateConstraints(obj: SynxObject, key: string, c: SynxConstraints, inSecret = false): void {
   const val = obj[key];
 
   // required
@@ -2091,12 +2234,15 @@ function validateConstraints(obj: SynxObject, key: string, c: SynxConstraints): 
           : text !== null && (c.min !== undefined || c.max !== undefined) ? scalarLength(text)
           : null;
   if (n !== null) {
+    // safety: a number in a group under `:secret` is not masked yet; of a
+    // text only the length is ever told.
+    const shown = inSecret && text === null ? '[SECRET]' : numberToText(n);
     if (c.min !== undefined && n < c.min) {
-      obj[key] = `CONSTRAINT_ERR: '${key}' value ${numberToText(n)} is below min ${numberToText(c.min)}`;
+      obj[key] = `CONSTRAINT_ERR: '${key}' value ${shown} is below min ${numberToText(c.min)}`;
       return;
     }
     if (c.max !== undefined && n > c.max) {
-      obj[key] = `CONSTRAINT_ERR: '${key}' value ${numberToText(n)} exceeds max ${numberToText(c.max)}`;
+      obj[key] = `CONSTRAINT_ERR: '${key}' value ${shown} exceeds max ${numberToText(c.max)}`;
       return;
     }
   }
@@ -2302,8 +2448,8 @@ function lockedValue(lockPath: string, key: string, kind: string): string {
     if (fs && !lock.foreign) {
       let fd = -1;
       try {
-        fd = fs.openSync(lockPath, 'r');
-        readLockFrom(lock, fd);
+        fd = openLock(lock, false);
+        if (fd !== -1) readLockFrom(lock, fd);
       } catch { /* the file does not exist yet */ } finally {
         if (fd !== -1) try { fs.closeSync(fd); } catch { /* ok */ }
       }
@@ -2319,22 +2465,51 @@ function lockedValue(lockPath: string, key: string, kind: string): string {
 }
 
 /**
- * Whether `.synx.lock` is there and is not a plain file — a symbolic link, a
- * directory, anything else. Looked at without following a link.
+ * Whether `.synx.lock` is there and is not a file of its own — a symbolic
+ * link, a directory, anything else, or a file with a second hard link.
+ * Looked at without following a link.
  *
  * safety: the file was opened wherever its name led. A link named
  * `.synx.lock` in the base directory had `:once` read a file outside it for
  * its values and append a line holding a key of the document to it (B-089).
- * As in synx-core, such a file is neither read nor written: the values of
- * this resolve stay in memory. A file that is not there is created as before.
+ * Such a file is neither read nor written: the values of this resolve stay in
+ * memory. A file that is not there is created as before.
  */
 function isForeignLock(lockPath: string): boolean {
   if (!fs) return false;
   try {
-    return !fs.lstatSync(lockPath).isFile();
+    return !isOwnFile(fs.lstatSync(lockPath));
   } catch {
     return false; // not there, or not to be looked at: the open reports it
   }
+}
+
+function isOwnFile(stat: { isFile(): boolean; nlink: number }): boolean {
+  return stat.isFile() && stat.nlink <= 1;
+}
+
+/**
+ * Open `.synx.lock` to read, or to append as well. -1 when what was opened is
+ * not a file of its own, which also covers a link put there since it was
+ * looked at. Throws what the open throws.
+ */
+function openLock(lock: LockFile, append: boolean): number {
+  if (!fs) return -1;
+  const c = fs.constants;
+  // Numbers only where there is a flag to add: Bun on Windows does not read
+  // `O_CREAT` in them, and `:once` recorded nothing there.
+  const flags = !c.O_NOFOLLOW ? (append ? 'a+' : 'r')
+    : (append ? c.O_RDWR | c.O_APPEND | c.O_CREAT : c.O_RDONLY) | c.O_NOFOLLOW;
+  const fd = fs.openSync(lock.path, flags, 0o666);
+  let own = false;
+  try {
+    own = isOwnFile(fs.fstatSync(fd));
+  } finally {
+    if (!own) fs.closeSync(fd);
+  }
+  if (own) return fd;
+  lock.foreign = true;
+  return -1;
 }
 
 /** Take in what the file has gained since it was last read. */
@@ -2371,7 +2546,7 @@ function recordLock(lock: LockFile, key: string, value: string): string {
     if (lock.fd === -1) {
       // Looked at again right before the write, as before the read.
       if (isForeignLock(lock.path)) lock.foreign = true;
-      else try { lock.fd = fs.openSync(lock.path, 'a+'); } catch { lock.fd = -1; }
+      else try { lock.fd = openLock(lock, true); } catch { lock.fd = -1; }
     }
     if (lock.fd !== -1) {
       try {
@@ -2408,22 +2583,36 @@ function trimSpaceStart(s: string): string {
   return i === 0 ? s : s.substring(i);
 }
 
+/**
+ * safety: a `:once` UUID may be used as a secret. Node below 19 has no global
+ * `crypto`, and there it came from `Math.random`, which can be predicted.
+ */
 function generateUuid(): string {
-  if (typeof crypto !== 'undefined' && typeof (crypto as any).randomUUID === 'function') {
-    return (crypto as any).randomUUID();
-  }
-  // Fallback manual generation
-  const hex = '0123456789abcdef';
+  const bytes = randomBytes16();
+  bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+  bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 9562 variant
   let out = '';
-  for (let i = 0; i < 36; i++) {
-    if (i === 8 || i === 13 || i === 18 || i === 23) out += '-';
-    else if (i === 14) out += '4';
-    else {
-      const r = Math.random() * 16 | 0;
-      out += hex[i === 19 ? (r & 0x3) | 0x8 : r];
-    }
+  for (let i = 0; i < 16; i++) {
+    if (i === 4 || i === 6 || i === 8 || i === 10) out += '-';
+    out += (bytes[i] + 0x100).toString(16).substring(1);
   }
   return out;
+}
+
+function randomBytes16(): Uint8Array {
+  const bytes = new Uint8Array(16);
+  const web = (globalThis as { crypto?: { getRandomValues?(into: Uint8Array): unknown } }).crypto;
+  if (web?.getRandomValues) {
+    web.getRandomValues(bytes);
+    return bytes;
+  }
+  try {
+    (require('crypto') as { randomFillSync(into: Uint8Array): unknown }).randomFillSync(bytes);
+  } catch {
+    // A runtime with neither.
+    for (let i = 0; i < 16; i++) bytes[i] = Math.random() * 256 | 0;
+  }
+  return bytes;
 }
 
 /** The integer a version part starts with, or 0. */
@@ -2463,12 +2652,13 @@ function extractFromFileContent(content: string, keyPath: string, ext: string): 
   let current: any;
   if (ext === 'json') {
     try {
-      current = parseJson(content);
+      current = JSON.parse(content);
     } catch {
       return null;
     }
     // What synx-core's JSON reader refuses is no document here either.
     if (!isPortableJson(current, 0)) return null;
+    if (NUMBER_TEXT_MATTERS.test(content)) current = readJsonExactly(content);
   } else {
     current = parseData(content, INCLUDED).root;
   }
@@ -2484,40 +2674,89 @@ function extractFromFileContent(content: string, keyPath: string, ext: string): 
   return current === undefined ? null : current;
 }
 
-/** Whether `JSON.parse` hands its reviver the source text of a number; `undefined` until asked. */
-let jsonSourceAccess: boolean | undefined;
+/**
+ * A number literal whose value alone does not say what was written: a
+ * fraction or an exponent (`8080.0`, `8e3`), digits enough to pass 2^53, or
+ * `-0`, which synx-core reads as the float -0.0 and not as an integer.
+ * It also matches inside strings, which only costs the second read.
+ */
+const NUMBER_TEXT_MATTERS = /[0-9](?:[.eE]|[0-9]{15})|-0(?![0-9])/;
 
 /**
- * `JSON.parse` that keeps what a number said, where the runtime lets it be
- * read (the `source` a reviver is given — Node 21, Bun 1.1).
+ * Read a document `JSON.parse` has accepted, keeping what each number said.
  *
  * spec: synx-core reads a JSON integer as an exact i64 and `8080.0` as a
  * float. `JSON.parse` alone rounds an id past 2^53 to another id and cannot
  * tell `8080.0` from `8080`: `:watch:id data.json` gave a different id here.
+ * The text a reviver can be given (`context.source`) is not used: Node 20 and
+ * older do not have it, and the same document read differently there.
+ *
+ * safety: `content` is valid JSON nested at most MAX_JSON_NESTING deep — the
+ * caller has checked both — so nothing here validates or bounds again.
  */
-function parseJson(content: string): unknown {
-  if (jsonSourceAccess === undefined) {
-    jsonSourceAccess = false;
-    try {
-      JSON.parse('1', ((_key: string, value: unknown, context: { source?: unknown } | undefined) => {
-        if (context !== undefined && context !== null && context.source === '1') jsonSourceAccess = true;
-        return value;
-      }) as (key: string, value: unknown) => unknown);
-    } catch {
-      jsonSourceAccess = false;
+function readJsonExactly(content: string): unknown {
+  let pos = 0;
+
+  /** The next character that is not white space or a separator. */
+  function next(): number {
+    for (;;) {
+      const c = content.charCodeAt(pos);
+      if (c !== 32 && c !== 10 && c !== 13 && c !== 9 && c !== 44 && c !== 58) return c;
+      pos++;
     }
   }
-  if (!jsonSourceAccess) return JSON.parse(content);
-  return JSON.parse(content, (function (this: object, key: string, value: unknown, context: { source?: unknown }): unknown {
-    if (typeof value !== 'number' || typeof context.source !== 'string') return value;
-    // An integer literal within i64 is that integer, a `bigint` past 2^53.
-    const exact = parseI64(context.source);
-    if (exact !== null) return exact;
-    if (Number.isSafeInteger(value) && this !== null && typeof this === 'object' && !Array.isArray(this)) {
-      noteIntegralFloat(this, key, true);
+
+  function string(): string {
+    const start = pos;
+    let escaped = false;
+    for (pos = start + 1; content.charCodeAt(pos) !== 34; pos++) {
+      if (content.charCodeAt(pos) === 92) { escaped = true; pos++; }
     }
-    return value;
-  }) as (key: string, value: unknown) => unknown);
+    pos++;
+    return escaped ? JSON.parse(content.substring(start, pos)) as string : content.substring(start + 1, pos - 1);
+  }
+
+  /** A value; `parent` and `key` say where it goes, for the note on a whole float. */
+  function value(parent: object | null, key: string): unknown {
+    const c = next();
+    if (c === 34) return string();
+    if (c === 123) {
+      pos++;
+      const obj: SynxObject = {};
+      while (next() !== 125) {
+        const k = string();
+        // Own data under any name, as `JSON.parse` makes it; the last of a repeated key wins.
+        setOwn(obj, k, value(obj, k) as SynxValue);
+      }
+      pos++;
+      return obj;
+    }
+    if (c === 91) {
+      pos++;
+      const list: unknown[] = [];
+      while (next() !== 93) list.push(value(null, ''));
+      pos++;
+      return list;
+    }
+    if (c === 116) { pos += 4; return true; }
+    if (c === 102) { pos += 5; return false; }
+    if (c === 110) { pos += 4; return null; }
+    const start = pos;
+    while (isNumberChar(content.charCodeAt(pos))) pos++;
+    const source = content.substring(start, pos);
+    // An integer literal within i64 is that integer, a `bigint` past 2^53.
+    const exact = source === '-0' ? null : parseI64(source);
+    const n = exact === null ? Number(source) : exact;
+    if (parent !== null) noteIntegralFloat(parent, key, exact === null && Number.isSafeInteger(n));
+    return n;
+  }
+
+  return value(null, '');
+}
+
+/** A digit, `-`, `+`, `.`, `e` or `E`. */
+function isNumberChar(c: number): boolean {
+  return (c >= 48 && c <= 57) || c === 45 || c === 43 || c === 46 || c === 101 || c === 69;
 }
 
 /** Deepest nesting of lists and objects synx-core's JSON reader accepts. */

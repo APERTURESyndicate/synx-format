@@ -182,7 +182,7 @@ final class Synx380Tests: XCTestCase {
     }
 
     func test_version_constant() {
-        XCTAssertEqual(Synx.version, "3.8.1")
+        XCTAssertEqual(Synx.version, "3.8.2")
     }
 
     // ── synx-core fixes after the 3.8.0 review ──────────────────────────────

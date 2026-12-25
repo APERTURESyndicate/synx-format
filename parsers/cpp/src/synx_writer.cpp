@@ -128,7 +128,10 @@ bool dash_line_safe(const Value& v) {
         case Value::Kind::Array: return false;
         case Value::Kind::String: {
             const std::string& s = *v.as_string();
-            return s.find('\n') == std::string::npos && synx_scalar(v).has_value() && !s.empty();
+            // safety: on the `- ` line the key and its value are one text, so a
+            // value that begins with `#` or `//` is a comment there.
+            return s.find('\n') == std::string::npos && synx_scalar(v).has_value() && !s.empty() && s[0] != '#'
+                && s.compare(0, 2, "//") != 0;
         }
         default: return true;
     }
@@ -140,6 +143,15 @@ std::vector<const Pair*> sorted_entries(const Object& map) {
     for (const auto& p : map) keys.push_back(&p);
     std::sort(keys.begin(), keys.end(), [](const Pair* a, const Pair* b) { return a->key < b->key; });
     return keys;
+}
+
+// `in_order`: the keys as they stand, for a document still to be resolved.
+std::vector<const Pair*> ordered_entries(const Object& map, bool in_order) {
+    if (!in_order) return sorted_entries(map);
+    std::vector<const Pair*> entries;
+    entries.reserve(map.size());
+    for (const auto& p : map) entries.push_back(&p);
+    return entries;
 }
 
 bool is_reserved_key(std::string_view key) noexcept {
@@ -262,10 +274,10 @@ void write_synx_multiline(std::string& out, std::string_view key, std::string_vi
     }
 }
 
-void write_synx_item(std::string& out, const Value& item, size_t indent, size_t depth) {
+void write_synx_item(std::string& out, const Value& item, size_t indent, size_t depth, bool in_order) {
     if (depth > kMaxWriteDepth) return;
     if (const Object* map = item.as_object()) {
-        std::vector<const Pair*> keys = sorted_entries(*map);
+        std::vector<const Pair*> keys = ordered_entries(*map, in_order);
         // An empty object in a list has no key for the `- ` line: a bare dash.
         if (keys.empty()) {
             push_indent(out, indent);
@@ -294,7 +306,7 @@ void write_synx_item(std::string& out, const Value& item, size_t indent, size_t 
         out.push_back('\n');
         for (size_t i = 0; i < keys.size(); ++i) {
             if (i == head && !repeat_head) continue;
-            write_synx_entry(out, names.name(keys[i]->key), keys[i]->value, indent + 2, depth + 1);
+            write_synx_entry(out, names.name(keys[i]->key), keys[i]->value, indent + 2, depth + 1, in_order);
         }
         return;
     }
@@ -318,19 +330,19 @@ void write_synx_item(std::string& out, const Value& item, size_t indent, size_t 
 
 } // namespace
 
-void write_synx_object(std::string& out, const Object& map, size_t indent, size_t depth) {
+void write_synx_object(std::string& out, const Object& map, size_t indent, size_t depth, bool in_order) {
     const KeyNames names(map);
-    for (const Pair* p : sorted_entries(map)) write_synx_entry(out, names.name(p->key), p->value, indent, depth);
+    for (const Pair* p : ordered_entries(map, in_order)) write_synx_entry(out, names.name(p->key), p->value, indent, depth, in_order);
 }
 
 void write_synx_entry(std::string& out, std::string_view key, const Value& value,
-                      size_t indent, size_t depth) {
+                      size_t indent, size_t depth, bool in_order) {
     if (depth > kMaxWriteDepth) return;
     if (const Object* map = value.as_object()) {
         push_indent(out, indent);
         out.append(key);
         out.push_back('\n');
-        write_synx_object(out, *map, indent + 2, depth + 1);
+        write_synx_object(out, *map, indent + 2, depth + 1, in_order);
         return;
     }
     if (const Array* items = value.as_array()) {
@@ -339,7 +351,7 @@ void write_synx_entry(std::string& out, std::string_view key, const Value& value
         // A bare key reads back as `{}`; `:join` is the SYNX surface of `[]`.
         if (items->empty()) out.append(":join");
         out.push_back('\n');
-        for (const Value& item : *items) write_synx_item(out, item, indent + 2, depth + 1);
+        for (const Value& item : *items) write_synx_item(out, item, indent + 2, depth + 1, in_order);
         return;
     }
     if (const std::string* s = value.as_string(); s && s->find('\n') != std::string::npos) {

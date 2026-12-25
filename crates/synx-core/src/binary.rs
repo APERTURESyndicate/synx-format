@@ -637,7 +637,12 @@ fn decode_includes(data: &[u8], pos: &mut usize, st: &StringTableReader, budget:
 pub fn compile(result: &ParseResult, resolved: bool) -> Vec<u8> {
     let mut st = StringTable::new();
     st.collect_value(&result.root);
-    let has_meta = !resolved && !result.metadata.is_empty();
+    // What is resolved after it is read back needs its `!include` lines and
+    // its order whether or not a key of its own has a marker: `{name:base}`
+    // was left as text, and `a {b}` / `b {c}` / `c 1`, sorted differently,
+    // came to something else.
+    let unresolved = !resolved && result.mode == Mode::Active;
+    let has_meta = !resolved && !result.metadata.is_empty() || unresolved && !result.includes.is_empty();
     if has_meta {
         st.collect_metadata(&result.metadata);
         st.collect_includes(&result.includes);
@@ -647,7 +652,7 @@ pub fn compile(result: &ParseResult, resolved: bool) -> Vec<u8> {
     // Build uncompressed payload
     let mut payload = Vec::with_capacity(1024);
     st.encode(&mut payload);
-    encode_value(&mut payload, &result.root, &st, has_meta);
+    encode_value(&mut payload, &result.root, &st, has_meta || unresolved);
     if has_meta {
         encode_metadata(&mut payload, &result.metadata, &st);
         encode_includes(&mut payload, &result.includes, &st);
@@ -1066,7 +1071,7 @@ mod tests {
         map.insert("int_pos".to_string(), Value::Int(42));
         map.insert("int_neg".to_string(), Value::Int(-100));
         map.insert("int_zero".to_string(), Value::Int(0));
-        map.insert("float_val".to_string(), Value::Float(3.14));
+        map.insert("float_val".to_string(), Value::Float(3.25));
         map.insert("string_val".to_string(), Value::String("hello world".into()));
         map.insert("secret_val".to_string(), Value::Secret("s3cr3t".into()));
         map.insert("array_val".to_string(), Value::Array(vec![
@@ -1438,5 +1443,93 @@ mod hardening_tests {
         assert_eq!(back.mode, Mode::Static);
         assert_eq!(back.root.as_object().unwrap()["greeting"], Value::String("Hello, Wario and {braces}".into()));
         assert_eq!(back.root.as_object().unwrap()["n"], Value::Int(5));
+    }
+
+    // Without a marker on any key, a document still has `!include` lines to
+    // lose and an order its `{references}` are read in.
+    #[test]
+    fn an_active_document_without_markers_comes_back_whole() {
+        let doc = "!active\n!include ./base.synx b\nz {y}\ny {x}\nx {name:b}\n";
+        let parsed = crate::parse(doc);
+        assert!(parsed.metadata.is_empty());
+        let back = decompile(&compile(&parsed, false)).unwrap();
+        assert_eq!(back.includes, parsed.includes);
+        assert_eq!(back.root.as_object().unwrap().keys().collect::<Vec<_>>(), ["z", "y", "x"]);
+        let text = crate::Synx::decompile(&crate::Synx::compile(doc, false)).unwrap();
+        assert_eq!(crate::parse(&text).includes, parsed.includes);
+
+        let chain = "!active\nz 1\nm {z}\na {m}\n";
+        let mut before = crate::parse(chain);
+        let mut after = decompile(&compile(&before, false)).unwrap();
+        crate::resolve(&mut before, &Default::default());
+        crate::resolve(&mut after, &Default::default());
+        assert_eq!(after.root, before.root);
+        assert_eq!(after.root["a"], Value::String("1".into()));
+
+        // Nothing to resolve, nothing to keep: the bytes are what they were.
+        let static_doc = crate::parse("!include ./base.synx b\nz 1\na 2\n");
+        assert_eq!(compile(&static_doc, false)[6], 0);
+        let sorted = decompile(&compile(&static_doc, false)).unwrap();
+        assert_eq!(sorted.root.as_object().unwrap().keys().collect::<Vec<_>>(), ["a", "z"]);
+    }
+
+    // Each text of a declaration goes on the key's line as it is.
+    #[test]
+    fn a_declaration_with_a_line_break_is_refused() {
+        type Put = fn(&mut Meta, String);
+        let places: [(&str, Put); 6] = [
+            ("marker", |m, t| m.markers[0] = t),
+            ("argument", |m, t| m.args = vec!["1".into(), t]),
+            ("type hint", |m, t| m.type_hint = Some(t)),
+            ("type", |m, t| m.constraints.as_mut().unwrap().type_name = Some(t)),
+            ("pattern", |m, t| m.constraints.as_mut().unwrap().pattern = Some(t)),
+            ("enum", |m, t| m.constraints.as_mut().unwrap().enum_values = Some(vec!["x".into(), t])),
+        ];
+        for doc in ["!active\na(int)[min:0]:random 1\n", "!active\ng\n  l\n    - a(int)[min:0]:random 1\n      b 2\n"] {
+            for (place, put) in places {
+                for (mode, resolved) in [(Mode::Static, false), (Mode::Active, false), (Mode::Active, true)] {
+                    let with = |text: &str| {
+                        let mut parsed = crate::parse(doc);
+                        parsed.mode = mode;
+                        let meta = parsed.metadata.values_mut().next().unwrap().values_mut().next().unwrap();
+                        put(meta, text.to_string());
+                        let mut data = compile(&parsed, false);
+                        if resolved {
+                            data[6] |= FLAG_RESOLVED;
+                        }
+                        crate::Synx::decompile(&data)
+                    };
+                    let forged = with("z 1\n!active\nleak:env PW\nq:zz");
+                    assert_eq!(forged.unwrap_err(), "a declaration of this .synxb file has no text form", "{}", place);
+                    // No other character is a reason to refuse.
+                    assert!(with("z\r\t #é").is_ok(), "{}", place);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_include_line_that_would_not_read_back_is_refused() {
+        let decompiled = |path: &str, alias: &str| {
+            let mut doc = crate::parse("!active\nk 1\n");
+            doc.includes = vec![IncludeDirective { path: path.into(), alias: alias.into() }];
+            crate::Synx::decompile(&compile(&doc, false))
+        };
+        for (path, alias) in [("./a.synx", "a"), ("./a.synx", "a b"), ("./.synx", ""), ("ü/é.synx", "é")] {
+            let text = decompiled(path, alias).unwrap();
+            let read = crate::parse(&text).includes;
+            assert_eq!((read[0].path.as_str(), read[0].alias.as_str()), (path, alias));
+        }
+        for (path, alias) in [
+            ("a\npw:env HOME", "a"),
+            ("a", "a\n!lock"),
+            ("a", "b\r\nc 1"),
+            ("a b", "c"),
+            ("", "a"),
+            ("a", " b"),
+            ("dir/a.synx", ""),
+        ] {
+            assert!(decompiled(path, alias).unwrap_err().contains("!include"), "{:?} {:?}", path, alias);
+        }
     }
 }

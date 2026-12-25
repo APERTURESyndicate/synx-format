@@ -6,6 +6,7 @@ import 'dart:math';
 
 import 'calc.dart';
 import 'constraints.dart';
+import 'links.dart';
 import 'meta.dart';
 import 'num.dart';
 import 'options.dart';
@@ -66,6 +67,9 @@ class _ResolveState {
 
   /// Bytes added so far (see [_maxExpansionBytes]).
   int expansion = 0;
+
+  /// `:once` values of a lock file that may not be written.
+  final Map<String, String> unsaved = {};
 }
 
 final _ResolveState _state = _ResolveState();
@@ -113,10 +117,52 @@ int _expansionRoom() => _maxExpansionBytes - _state.expansion;
   }
 }
 
+/// [_valueCostOf] for a copy that has [room] bytes of budget left: null as soon
+/// as the cost passes it, without measuring the rest — every further copy of a
+/// large group used to be measured whole to learn it would not fit.
+(int, int)? _valueCostWithin(SynxValue value, int room) {
+  var left = room;
+  int? walk(SynxValue v) {
+    left -= _valueCost;
+    if (v is SynxStr) left -= utf8Len(v.value);
+    if (v is SynxSecret) left -= utf8Len(v.value);
+    if (left < 0) return null;
+    var depth = 0;
+    switch (v) {
+      case SynxArr(values: var items):
+        for (final item in items) {
+          final d = walk(item);
+          if (d == null) return null;
+          if (d > depth) depth = d;
+        }
+        return depth + 1;
+      case SynxObj(map: var m):
+        for (final e in m.entryView) {
+          left -= utf8Len(e.key);
+          final d = left < 0 ? null : walk(e.value);
+          if (d == null) return null;
+          if (d > depth) depth = d;
+        }
+        return depth + 1;
+      default:
+        return 0;
+    }
+  }
+
+  final nesting = walk(value);
+  return nesting == null ? null : (room - left, nesting);
+}
+
 /// A copy of [value] for a marker to place in an object [depth] levels below
-/// the root, or the error it leaves instead.
+/// the root, or the error it leaves instead. The budget is asked before the
+/// depth, as in the reference.
 SynxValue _budgetedCopy(SynxValue value, int depth) {
-  final (cost, nesting) = _valueCostOf(value);
+  final measured = _valueCostWithin(value, _expansionRoom());
+  if (measured == null) {
+    _state.expansion = _maxExpansionBytes;
+    return synxString(_limitErr);
+  }
+  final (cost, nesting) = measured;
   if (depth + nesting >= maxResolveDepth) return synxString(_nestingErr);
   if (!_charge(cost)) return synxString(_limitErr);
   return cloneValue(value);
@@ -158,6 +204,40 @@ int _metaMapCost(SynxMetaMap mm) {
   var cost = _valueCost;
   mm.forEach((k, m) => cost += _metaCost(k, m));
   return cost;
+}
+
+/// What `:split` in this chain cuts at.
+String _splitSeparator(List<String> markers) {
+  final word = _Resolver._arg(markers, 'split', 1);
+  return word != null ? _delimiter(word) : ',';
+}
+
+/// The items `:split` makes of a text.
+Iterable<String> _splitParts(String text, String sep) =>
+    _rustSplit(text, sep).map(trimWs).where((part) => part.isNotEmpty);
+
+/// What the items of a copied `key:split` text will cost against the budget.
+/// The text may be one of a list or a group that `:random`, `:geo` or `:i18n`
+/// picks from first, or a default in the chain itself: the longest counts.
+int _splitCost(SynxValue? value, SynxMeta meta) {
+  if (!meta.markers.contains('split')) return 0;
+  final sep = _splitSeparator(meta.markers);
+  int most(SynxValue? v) => switch (v) {
+        SynxStr(value: var s) => _splitParts(s, sep).length,
+        SynxArr(values: var items) => items.fold(0, (n, item) => max(n, most(item))),
+        SynxObj(map: var m) => m.entryView.fold(0, (n, e) => max(n, most(e.value))),
+        _ => 0,
+      };
+  return meta.markers.fold(most(value), (n, s) => max(n, _splitParts(s, sep).length)) * _valueCost;
+}
+
+/// The error `:calc` leaves. What it quotes is a piece of the expression, which
+/// under `:secret` is the value: `pin:secret:env:calc PIN` printed the PIN.
+SynxValue _calcError(String error, bool secret) {
+  final open = error.indexOf("'"), close = error.lastIndexOf("'");
+  return synxString(secret && open >= 0 && open < close
+      ? 'CALC_ERR: ${error.substring(0, open + 1)}[SECRET]${error.substring(close)}'
+      : 'CALC_ERR: $error');
 }
 
 /// [s] is an error the engine left in place of a value.
@@ -212,7 +292,11 @@ bool isBuiltinMarker(String name) => _builtinMarkers.contains(name);
 final Map<String, List<DateTime>> _spamBuckets = {};
 
 /// Apply markers and constraints to `result` in place. No-op on Static mode.
-void resolve(SynxParseResult result, SynxOptions opts) {
+void resolve(SynxParseResult result, SynxOptions opts) => _resolveIn(result, opts, false);
+
+/// [inSecret]: the document is included under `:secret`, so every value in it
+/// is one and no error quotes it.
+void _resolveIn(SynxParseResult result, SynxOptions opts, bool inSecret) {
   if (result.mode != SynxMode.active) return;
   final s = _state;
   if (s.depth == 0) {
@@ -220,10 +304,11 @@ void resolve(SynxParseResult result, SynxOptions opts) {
     s.reads = 0;
     s.readBytes = 0;
     s.expansion = 0;
+    s.unsaved.clear();
   }
   s.depth++;
   try {
-    _Resolver(result, opts).run();
+    _Resolver(result, opts, inSecret).run();
   } finally {
     s.depth--;
   }
@@ -232,6 +317,7 @@ void resolve(SynxParseResult result, SynxOptions opts) {
 class _Resolver {
   final SynxParseResult result;
   final SynxOptions opts;
+  final bool inSecret;
   final Random rng;
   late final Map<String, SynxValue> includes;
 
@@ -243,7 +329,7 @@ class _Resolver {
   /// object path and key (see [_maskSecretLiterals]).
   final Map<String, Map<String, SynxValue>> secretOriginals = {};
 
-  _Resolver(this.result, this.opts) : rng = _seedRng(opts);
+  _Resolver(this.result, this.opts, this.inSecret) : rng = _seedRng(opts);
 
   static Random _seedRng(SynxOptions o) {
     final s = o.env?['SYNX_SEED'];
@@ -277,13 +363,14 @@ class _Resolver {
         try {
           final full = _jailPath(opts.basePath ?? '.', v.value);
           _checkFileSize(full);
-          final included = _includeFile(full, v.value).root;
+          final secret = inSecret || meta.isSecret;
+          final included = _includeFile(full, v.value, secret).root;
           preresolved[e.key] = (v.value, included);
           // safety: the tree is also what `{leaf:key}` reads. Under `:secret`
           // that scope gets the masked tree, or `x {password:db}` printed what
           // `db:secret:include` hid.
           includes.putIfAbsent(
-              e.key, () => meta.markers.contains('secret') ? maskSecretValue(cloneValue(included)) : included);
+              e.key, () => secret ? maskSecretValue(cloneValue(included)) : included);
         } catch (_) {
           // Same as Rust: an unreadable include is no alias.
         }
@@ -315,6 +402,7 @@ class _Resolver {
     // safety: every value under `:secret` is masked before any resolution, so
     // no field that names it — `{that_key}`, `:alias`, `:map` — reads the
     // plain text, wherever in the document it stands.
+    _spreadItemSecrets();
     _maskSecretLiterals(result.root, '');
 
     if (rootObj is SynxObj) {
@@ -322,7 +410,7 @@ class _Resolver {
       for (final k in rootObj.map.keyView) {
         if (_isCalcSpecialKey(k)) rootSpecial.add(k);
       }
-      _resolveValue(rootObj.map, metadata.isNotEmpty ? '' : null, 0);
+      _resolveValue(rootObj.map, metadata.isNotEmpty ? '' : null, 0, inSecret);
     }
 
     _validateFields(result.root, constraints, types);
@@ -332,7 +420,10 @@ class _Resolver {
   /// markers, then the next key — so a marker sees every key before it fully
   /// resolved, at any depth. After all keys, the `{…}` interpolation pass.
   /// [path] is null when the document has no metadata at all.
-  void _resolveValue(SynxObject map, String? path, int depth) {
+  ///
+  /// [inSecret]: the object lies in a group under `:secret`. Its values are
+  /// masked with the group, after they are resolved.
+  void _resolveValue(SynxObject map, String? path, int depth, bool inSecret) {
     if (depth >= maxResolveDepth) {
       for (final k in map.keys) {
         map[k] = synxString(_nestingErr);
@@ -353,21 +444,22 @@ class _Resolver {
           if (original is SynxObj || original is SynxArr) _maskSecretSubtree(original, _childPath(path, key)!);
         }
       }
+      final meta = mm?[key];
+      final childInSecret = inSecret || (meta != null && meta.isSecret);
       final child = map[key];
       if (child is SynxObj) {
-        _resolveValue(child.map, _childPath(path, key), depth + 1);
+        _resolveValue(child.map, _childPath(path, key), depth + 1, childInSecret);
       } else if (child is SynxArr) {
         final listPath = _childPath(path, key);
         final items = child.values;
         for (var idx = 0; idx < items.length; idx++) {
           final item = items[idx];
           if (item is SynxObj) {
-            _resolveValue(item.map, listPath == null ? null : '$listPath.#$idx', depth + 1);
+            _resolveValue(item.map, listPath == null ? null : '$listPath.#$idx', depth + 1, childInSecret);
           }
         }
       }
-      final meta = mm?[key];
-      if (meta != null) _applyMarkers(map, key, meta, path!, depth);
+      if (meta != null) _applyMarkers(map, key, meta, path!, depth, inSecret);
       if (!hasBrace) {
         final v = map[key];
         if (v is SynxStr && v.value.contains('{')) hasBrace = true;
@@ -403,21 +495,23 @@ class _Resolver {
   /// Resolve [rel] inside [base] or throw (Rust `jail_path`). Judged by the
   /// real path: a junction or a symbolic link inside the base that leads out
   /// of it is an escape.
-  String _jailPath(String base, String rel) {
+  /// An error names the path as [shown].
+  String _jailPath(String base, String rel, [String? shown]) {
+    shown ??= rel;
     if (rel.isNotEmpty && (rel[0] == '/' || rel[0] == '\\')) {
-      throw StateError("SECURITY: rooted paths are not allowed: '$rel'");
+      throw StateError("SECURITY: rooted paths are not allowed: '$shown'");
     }
     if (_isAbsolute(rel)) {
-      throw StateError("SECURITY: absolute paths are not allowed: '$rel'");
+      throw StateError("SECURITY: absolute paths are not allowed: '$shown'");
     }
     // A drive-relative path (`C:x`) leaves the base on Windows.
     if (Platform.isWindows && rel.length >= 2 && rel.codeUnitAt(1) == 0x3A && _isAsciiLetter(rel.codeUnitAt(0))) {
-      throw StateError("SECURITY: path escapes base directory: '$rel'");
+      throw StateError("SECURITY: path escapes base directory: '$shown'");
     }
     // safety: `NUL`, `con.txt` or `COM1` in any directory opens a device on
     // Windows; synx-core reaches the disk through a verbatim path, where these
     // are ordinary missing files.
-    if (Platform.isWindows && _hasDeviceName(rel)) throw StateError('file not found: $rel');
+    if (Platform.isWindows && _hasDeviceName(rel)) throw StateError('file not found: $shown');
     // A base that cannot be resolved refuses instead of jailing nothing.
     final b = base.isEmpty ? '.' : base;
     String baseCanon;
@@ -434,15 +528,15 @@ class _Resolver {
       // The file may not exist yet — at least verify no `..` escapes, judged
       // by the path as the document wrote it.
       if (rel.split(_pathSeparators).contains('..')) {
-        throw StateError("SECURITY: path traversal detected: '$rel'");
+        throw StateError("SECURITY: path traversal detected: '$shown'");
       }
       if (!_isSubPath(baseCanon, full)) {
-        throw StateError("SECURITY: path escapes base directory: '$rel'");
+        throw StateError("SECURITY: path escapes base directory: '$shown'");
       }
       return full;
     }
     if (!_isSubPath(baseCanon, fullCanon)) {
-      throw StateError("SECURITY: path escapes base directory: '$rel'");
+      throw StateError("SECURITY: path escapes base directory: '$shown'");
     }
     return fullCanon;
   }
@@ -538,7 +632,7 @@ class _Resolver {
   /// safety: the depth cap alone let `a:include self.synx` / `b:include
   /// self.synx` resolve 2^16 times — minutes for a three-line file. A cycle
   /// now stops at its first repeat, and the budget bounds an acyclic fan-out.
-  SynxParseResult _includeFile(String full, String shown) {
+  SynxParseResult _includeFile(String full, String shown, bool inSecret) {
     final id = Platform.isWindows ? full.toLowerCase() : full;
     if (_state.chain.contains(id)) throw StateError("circular include: '$shown'");
     if (_state.reads >= _maxIncludeReads) {
@@ -548,7 +642,7 @@ class _Resolver {
     _state.chain.add(id);
     try {
       final sub = parser.parse(_readBudgeted(full, shown));
-      if (sub.mode == SynxMode.active) resolve(sub, _childOptions(File(full).parent.path));
+      if (sub.mode == SynxMode.active) _resolveIn(sub, _childOptions(File(full).parent.path), inSecret);
       return sub;
     } finally {
       _state.chain.removeLast();
@@ -574,7 +668,7 @@ class _Resolver {
       try {
         final full = _jailPath(opts.basePath ?? '.', inc.path);
         _checkFileSize(full);
-        map[inc.alias] = _includeFile(full, inc.path).root;
+        map[inc.alias] = _includeFile(full, inc.path, inSecret).root;
       } catch (_) {
         // Same as Rust: skip failed includes.
       }
@@ -595,10 +689,11 @@ class _Resolver {
       // package; a bad manifest path counts as absent (Rust `is_contained_relative`).
       if (!_isSafeRelative(use.pkg)) continue;
       final pkgDir = '$pkgRoot/${use.pkg}';
+      if (_leavesBase('$pkgDir/synx-pkg.synx')) continue;
       final main = _manifestMain(pkgDir);
       final entry = main != null ? '$pkgDir/$main' : '$pkgDir/src/main.synx';
       final f = File(entry);
-      if (!f.existsSync()) continue;
+      if (!f.existsSync() || _leavesBase(entry)) continue;
       try {
         _checkFileSize(entry);
         String opened;
@@ -607,12 +702,27 @@ class _Resolver {
         } on FileSystemException {
           opened = f.absolute.path;
         }
-        map[use.alias] = _includeFile(opened, use.pkg).root;
+        map[use.alias] = _includeFile(opened, use.pkg, inSecret).root;
       } catch (_) {
         // skip failed packages
       }
     }
     return map;
+  }
+
+  /// A package file that exists and really lies outside the base directory: a
+  /// link put in `synx_packages` would have any file of the user's read as a
+  /// package. A host that names a packages path vouches for it.
+  bool _leavesBase(String file) {
+    if (opts.packagesPath != null) return false;
+    try {
+      if (!File(file).existsSync()) return false;
+      final real = File(file).resolveSymbolicLinksSync();
+      final base = Directory(opts.basePath ?? '.').resolveSymbolicLinksSync();
+      return !real.startsWith(base.endsWith(Platform.pathSeparator) ? base : '$base${Platform.pathSeparator}');
+    } on FileSystemException {
+      return true;
+    }
   }
 
   /// The manifest's first contained `main` / `entry` path, relative to the package directory.
@@ -666,6 +776,11 @@ class _Resolver {
       if (head != null) nestedIndex.putIfAbsent(head, () => []).add(path);
     }
 
+    // Root groups marked `:secret`: what is inherited from them stays secret.
+    final secretGroups = <String>{
+      for (final e in rootMeta.entries)
+        if (e.value.isSecret) e.key,
+    };
     final map = root.map;
     for (final (childKey, parents) in inherits) {
       // spec: only an object inherits; a list or a scalar child is left as written.
@@ -686,8 +801,8 @@ class _Resolver {
         final pv = map[parentName];
         if (pv is SynxObj) {
           for (final e in pv.map.entryView) {
-            final (cost, _) = _valueCostOf(e.value);
-            if (!_charge(cost + utf8Len(e.key))) {
+            final measured = _valueCostWithin(e.value, _expansionRoom());
+            if (!_charge(measured == null ? _maxExpansionBytes + 1 : measured.$1 + utf8Len(e.key))) {
               withinBudget = false;
               break parentsLoop;
             }
@@ -716,11 +831,26 @@ class _Resolver {
         final from = src ?? childKey;
         final m = metadata[parser.keySegment(from)]?[k];
         if (m != null) {
-          if (src != null && !_charge(_metaCost(k, m))) {
+          // safety: with its `:split` the text becomes many values in every child.
+          if (src != null && !_charge(_metaCost(k, m) + _splitCost(merged[k], m))) {
             withinBudget = false;
             break;
           }
           top[k] = _cloneMeta(m);
+        }
+        // safety: a copy of a field of a `:secret` group is that field. The
+        // copies were taken before the group was masked and carried no mark of
+        // their own, so the child printed all the parent hid.
+        if (src != null && secretGroups.contains(src)) {
+          final declared = top[k] ?? SynxMeta();
+          if (!declared.isSecret) {
+            if (!_charge(2 * _valueCost + utf8Len(k))) {
+              withinBudget = false;
+              break;
+            }
+            declared.markers = ['secret', ...declared.markers];
+            top[k] = declared;
+          }
         }
         if (src != null) {
           final prefix = '${parser.keySegment(src)}.${parser.keySegment(k)}';
@@ -730,7 +860,10 @@ class _Resolver {
             final mm = metadata[path];
             if (mm == null) continue;
             final rest = path.substring(prefix.length);
-            if (!_charge(_metaMapCost(mm) + utf8Len(path))) {
+            final group = _below(merged[k], rest);
+            var split = 0;
+            if (group is SynxObj) mm.forEach((key, m) => split += _splitCost(group.map[key], m));
+            if (!_charge(_metaMapCost(mm) + utf8Len(path) + split)) {
               withinBudget = false;
               break;
             }
@@ -831,7 +964,7 @@ class _Resolver {
       final c = constraints[key];
       if (c != null &&
           !(val is SynxStr && (val.value.startsWith('CONSTRAINT_ERR:') || val.value.startsWith('TYPE_ERR:')))) {
-        final err = constraintViolation(key, val, c);
+        final err = constraintViolation(key, val, c, inSecret: inSecret);
         if (err != null) {
           val = _fail(o, key, err);
         }
@@ -858,10 +991,10 @@ class _Resolver {
     return v;
   }
 
-  void _validateConstraints(SynxObject map, String key, SynxConstraints c) {
+  void _validateConstraints(SynxObject map, String key, SynxConstraints c, bool inSecret) {
     final v = map[key];
     if (v != null) {
-      final err = constraintViolation(key, v, c);
+      final err = constraintViolation(key, v, c, inSecret: inSecret);
       if (err != null) _fail(map, key, err);
     } else if (c.required) {
       _fail(map, key, "CONSTRAINT_ERR: '$key' is required");
@@ -885,7 +1018,7 @@ class _Resolver {
     final mm = metadata[path];
     if (mm != null) {
       mm.forEach((key, meta) {
-        if (!meta.markers.contains('secret')) return;
+        if (!meta.isSecret) return;
         final v = o[key];
         if (v == null || v is SynxSecret || v is SynxNull) return;
         o[key] = maskSecretValue(cloneValue(v));
@@ -898,6 +1031,58 @@ class _Resolver {
     }
   }
 
+  /// Hide what an item `- db:secret` holds.
+  ///
+  /// safety: every line under the dash belongs to the item, so in `- db:secret`
+  /// / `    pass hunter2` the marker had nothing to hide — `db` is an empty
+  /// group — and `pass`, written as if it were in `db`, was printed. Each key of
+  /// such an item is given the marker itself, first in its chain.
+  void _spreadItemSecrets() {
+    metadata.forEach((path, mm) {
+      if (!path.contains('.#') || !mm.values.any((m) => m.isOnlySecret)) return;
+      final item = _below(result.root, path);
+      if (item is! SynxObj || item.map.isEmpty) return;
+      final keys = item.map.keys;
+      final opens = mm[keys.first];
+      if (opens == null || !opens.isOnlySecret) return;
+      // A head without a value is an empty group, or with a type what that type
+      // makes of an empty text: `- db(object):secret` is `""`.
+      final hint = opens.typeHint;
+      final isEmpty = switch (item.map[keys.first]) {
+        SynxObj(map: var m) => m.isEmpty,
+        SynxStr(value: var s) => s.isEmpty,
+        SynxInt(value: var n) => hint == 'int' && n == 0,
+        SynxFloat(value: var f) => hint == 'float' && f == 0,
+        SynxBool(value: var b) => hint == 'bool' && !b,
+        _ => false,
+      };
+      if (!isEmpty) return;
+      for (final key in keys.skip(1)) {
+        final declared = mm.putIfAbsent(key, SynxMeta.new);
+        if (!declared.isSecret) declared.markers = ['secret', ...declared.markers];
+      }
+    });
+  }
+
+  /// The value a metadata path leads to from [value]; an empty path is the
+  /// value itself.
+  static SynxValue? _below(SynxValue? value, String path) {
+    final rest = path.startsWith('.') ? path.substring(1) : path;
+    if (rest.isEmpty) return value;
+    for (final segment in parser.metaPathSegments(rest)) {
+      final at = value;
+      if (at is SynxObj) {
+        value = at.map[segment];
+      } else if (at is SynxArr && segment.startsWith('#')) {
+        final idx = int.tryParse(segment.substring(1)) ?? -1;
+        value = idx >= 0 && idx < at.values.length ? at.values[idx] : null;
+      } else {
+        return null;
+      }
+    }
+    return value;
+  }
+
   /// [_maskSecretLiterals] for the object or list at [path].
   void _maskSecretSubtree(SynxValue child, String path) {
     if (child is SynxObj) {
@@ -905,7 +1090,13 @@ class _Resolver {
     } else if (child is SynxArr) {
       for (var idx = 0; idx < child.values.length; idx++) {
         final item = child.values[idx];
-        if (item is SynxObj) _maskSecretLiterals(item, '$path.#$idx');
+        if (item is SynxObj) {
+          _maskSecretLiterals(item, '$path.#$idx');
+        } else if (item is SynxStr && (metadata['$path.#$idx']?.values.any((m) => m.isSecret) ?? false)) {
+          // `- token:secret hunter2` with nothing under it is a text and has no
+          // turn of its own: it stays masked.
+          child.values[idx] = maskSecretValue(item);
+        }
       }
     }
   }
@@ -1007,12 +1198,16 @@ class _Resolver {
   }
 
   /// [depth] is how many levels below the root [map] sits.
-  void _applyMarkers(SynxObject map, String key, SynxMeta meta, String path, int depth) {
+  void _applyMarkers(SynxObject map, String key, SynxMeta meta, String path, int depth, bool inSecret) {
     final markers = meta.markers;
     final root = result.root;
     final mb = markers.toSet();
     bool has(String m) => mb.contains(m);
-    final secret = has('secret');
+    // [own]: the key asks for its value to be masked. [secret]: no error may
+    // quote it — asked of the key's own chain alone, a key inside a `:secret`
+    // group quoted its value.
+    final own = meta.isSecret;
+    final secret = inSecret || own;
 
     // ── :spam ── key:spam:MAX_CALLS[:WINDOW_SEC] target
     if (has('spam')) {
@@ -1025,7 +1220,10 @@ class _Resolver {
       final cur0 = map[key];
       final target = cur0 != null ? valueToString(cur0) : key;
       if (!_allowSpam('$key::$target', maxCalls, windowSec)) {
-        map[key] = synxString("SPAM_ERR: '$target' exceeded $maxCalls calls per ${windowSec}s");
+        // safety: under `:secret` the target is the secret, and the error
+        // stays in the clear.
+        final shown = secret ? '[SECRET]' : target;
+        map[key] = synxString("SPAM_ERR: '$shown' exceeded $maxCalls calls per ${windowSec}s");
         return;
       }
       final cur = map[key];
@@ -1047,20 +1245,23 @@ class _Resolver {
         }
         final pre = path.isEmpty ? preresolved[key] : null;
         if (pre != null && pre.$1 == v.value) {
-          map[key] = _placedDocument(cloneValue(pre.$2), depth, secret);
+          map[key] = _placedDocument(cloneValue(pre.$2), depth, own);
           return;
         }
+        // safety: under `:secret` a path is most often one by mistake
+        // (`password:secret:include hunter2`): no error quotes it.
+        final shown = secret ? '[SECRET]' : v.value;
         try {
-          final full = _jailPath(opts.basePath ?? '.', v.value);
+          final full = _jailPath(opts.basePath ?? '.', v.value, shown);
           _checkFileSize(full);
-          map[key] = _placedDocument(_includeFile(full, v.value).root, depth, secret);
+          map[key] = _placedDocument(_includeFile(full, shown, secret).root, depth, own);
         } on StateError catch (e) {
           map[key] = synxString('INCLUDE_ERR: ${e.message}');
         }
       }
       // safety: the chain ends here, so `:secret` is applied here — a value
       // that was not a path (`k:secret:include 5`) stayed in the clear.
-      if (secret) {
+      if (own) {
         final cur = map[key];
         if (cur != null) map[key] = maskSecretValue(cur);
       }
@@ -1077,11 +1278,13 @@ class _Resolver {
         final forceStr = _wantsString(meta);
         final di = markers.indexOf('default');
         if (envVal != null && envVal.isNotEmpty) {
-          map[key] = _externalValue(envVal, forceStr, secret);
+          // safety: a copy like any other. 100 000 keys that read one variable
+          // of 8 KB made 780 MB out of a document of 1.2 MB.
+          map[key] = _charge(utf8Len(envVal)) ? _externalValue(envVal, forceStr, own) : synxString(_limitErr);
         } else if (di >= 0 && markers.length > di + 1) {
           // All parts after `default`, joined back: IPs (0.0.0.0) and URLs survive.
           final fallback = markers.sublist(di + 1).join(':');
-          map[key] = _externalValue(fallback, forceStr, secret);
+          map[key] = _externalValue(fallback, forceStr, own);
         } else {
           map[key] = synxNull();
         }
@@ -1119,7 +1322,7 @@ class _Resolver {
         final calcExpr = _arg(markers, 'calc', 1);
         if (has('calc') && n != null && calcExpr != null && calcExpr.isNotEmpty && '+-*/%'.contains(calcExpr[0])) {
           final res = safeCalc('${formatNumber(n)} $calcExpr');
-          out = res.ok ? _numberValue(res.value) : synxString('CALC_ERR: ${res.error}');
+          out = res.ok ? _numberValue(res.value) : _calcError(res.error, secret);
         }
         map[key] = out;
       }
@@ -1172,7 +1375,7 @@ class _Resolver {
           return;
         }
         final res = safeCalc(resolved);
-        map[key] = res.ok ? _numberValue(res.value) : synxString('CALC_ERR: ${res.error}');
+        map[key] = res.ok ? _numberValue(res.value) : _calcError(res.error, secret);
       }
     }
 
@@ -1257,14 +1460,16 @@ class _Resolver {
     if (has('split')) {
       final v = map[key];
       if (v is SynxStr) {
-        final sk = _arg(markers, 'split', 1);
-        final sep = sk != null ? _delimiter(sk) : ',';
-        final items = <SynxValue>[];
-        for (final p in _rustSplit(v.value, sep)) {
-          final t = trimWs(p);
-          if (t.isNotEmpty) items.add(_castPrimitive(t));
-        }
-        map[key] = synxArray(items);
+        final parts = _splitParts(v.value, _splitSeparator(markers)).toList();
+        // safety: a text that was copied here is charged by its length, and each
+        // byte of `x,x,x` becomes a value many times its size: `k:ref:split big`
+        // on 10 000 lines took 2 GB. A text that stands in the document is not
+        // charged, as nothing repeats it; one that `:inherit` copied was charged
+        // there.
+        final copied = has('env') || has('ref') || has('alias') || has('spam');
+        map[key] = copied && !_charge(parts.length * _valueCost)
+            ? synxString(_limitErr)
+            : synxArray([for (final p in parts) _castPrimitive(p)]);
       }
     }
 
@@ -1465,17 +1670,25 @@ class _Resolver {
     if (has('once')) {
       final gen = _arg(markers, 'once', 1) ?? 'uuid';
       final lockPath = '${opts.basePath ?? '.'}/.synx.lock';
-      final existing = _readLock(lockPath, key);
-      if (existing != null) {
-        map[key] = synxString(existing);
+      String generate() => switch (gen) {
+            'timestamp' => (DateTime.now().millisecondsSinceEpoch ~/ 1000).toString(),
+            'random' => rng.nextInt(4294967295).toString(),
+            _ => _uuid(),
+          };
+      // safety: a cloned repository can ship the lock as a link to any file of
+      // the user's. It was appended to and read back as config values; now such
+      // a lock is left alone and the values live as long as the resolve.
+      if (!lockUsable(lockPath)) {
+        map[key] = synxString(_state.unsaved.putIfAbsent('$lockPath\u0000$key', generate));
       } else {
-        final generated = switch (gen) {
-          'timestamp' => (DateTime.now().millisecondsSinceEpoch ~/ 1000).toString(),
-          'random' => rng.nextInt(4294967295).toString(),
-          _ => _uuid(),
-        };
-        _writeLock(lockPath, key, generated);
-        map[key] = synxString(generated);
+        final existing = _readLock(lockPath, key);
+        if (existing != null) {
+          map[key] = synxString(existing);
+        } else {
+          final generated = generate();
+          _writeLock(lockPath, key, generated);
+          map[key] = synxString(generated);
+        }
       }
     }
 
@@ -1496,9 +1709,10 @@ class _Resolver {
           map[key] = synxString('WATCH_ERR: max include depth ($maxD) exceeded');
           return;
         }
+        final shown = secret ? '[SECRET]' : v.value;
         String full;
         try {
-          full = _jailPath(opts.basePath ?? '.', v.value);
+          full = _jailPath(opts.basePath ?? '.', v.value, shown);
           _checkFileSize(full);
         } on StateError catch (e) {
           map[key] = synxString('WATCH_ERR: ${e.message}');
@@ -1506,7 +1720,7 @@ class _Resolver {
         }
         final kp = _arg(markers, 'watch', 1);
         try {
-          final content = _readBudgeted(full, v.value);
+          final content = _readBudgeted(full, shown);
           final dot = full.lastIndexOf('.');
           final sep = max(full.lastIndexOf('/'), full.lastIndexOf('\\'));
           final ext = dot > sep ? full.substring(dot + 1) : '';
@@ -1527,7 +1741,7 @@ class _Resolver {
     // what gets masked. It used to sit after `:alias`: `t:secret:once` came
     // out as plain text and `:secret:format` formatted the mask. `:prompt` and
     // custom markers below still see only the mask.
-    if (secret) {
+    if (own) {
       final v = map[key];
       if (v != null) map[key] = maskSecretValue(v);
     }
@@ -1549,14 +1763,24 @@ class _Resolver {
         if (isBuiltinMarker(m)) continue;
         final fn = opts.markerFns[m];
         if (fn == null) continue;
-        map[key] = fn(key, markers.sublist(i + 1), map[key] ?? synxNull());
+        var args = markers.sublist(i + 1);
+        var given = map[key] ?? synxNull();
+        if (secret) {
+          // safety: a custom marker sees the mask, not the secret — not the
+          // default it falls back to, and not a key of a `:secret` group, masked
+          // only with the group.
+          given = maskSecretValue(cloneValue(given));
+          final d = args.indexOf('default');
+          if (d >= 0) args = [...args.take(d + 1), for (final _ in args.skip(d + 1)) '[SECRET]'];
+        }
+        map[key] = fn(key, args, given);
         break; // only one custom marker per key
       }
     }
 
     // ── Constraint validation (always last, after all markers resolved) ──
     final c = meta.constraints;
-    if (c != null) _validateConstraints(map, key, c);
+    if (c != null) _validateConstraints(map, key, c, inSecret);
   }
 
   bool _safePathExists(String rel) {

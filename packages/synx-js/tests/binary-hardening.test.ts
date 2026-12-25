@@ -109,6 +109,17 @@ describe('synxb — malformed payloads are rejected, never hang or crash', () =>
   });
 });
 
+// perf: the decoder shares equal plain lists and the writer joins as it goes
+// (B-038.5, checked for memory by tests/adversarial); the text is the same.
+describe('synxb — many small lists', () => {
+  test('lists of nothing, null and booleans come back, past one joined chunk', () => {
+    const items = Array.from({ length: 600 }, (_, i) => ['  - _value\n    _value:join', '  - _value\n    _value\n      - null', '  - _value\n    _value\n      - true', `  - _value\n    _value\n      - ${i}`][i % 4]);
+    const text = `k\n${items.join('\n')}\n`;
+    expect(Synx.decompile(Synx.compile(text))).toBe(text);
+    expect(Synx.stringify(Synx.parse(text))).toBe(text);
+  });
+});
+
 describe('synxb — __proto__ payload does not pollute', () => {
   test('decompile never touches Object.prototype', () => {
     // A normal document; the guarantee is structural (null-proto build), so the
@@ -140,5 +151,62 @@ describe('multiline blocks parse in linear time', () => {
     expect(body[0]).toBe('base');
     expect(body[1]).toBe('  deep');
     expect(body.length).toBe(20000);
+  });
+});
+
+describe('an !include line in a decompiled file', () => {
+  const decompiled = (path: string, alias: string): string => {
+    const { parseData } = require('../src/parser') as typeof import('../src/parser');
+    const { compileSynxb } = require('../src/binary') as typeof import('../src/binary');
+    const doc = parseData('!active\nk 1\n');
+    doc.includes = [{ path, alias }];
+    return require('../src/index').default.decompile(compileSynxb(doc, false));
+  };
+
+  test('reads back as the include it came from', () => {
+    for (const [path, alias] of [['./a.synx', 'a'], ['./a.synx', 'a b'], ['./.synx', ''], ['ü/é.synx', 'é']]) {
+      expect(require('../src/parser').parseData(decompiled(path, alias)).includes).toEqual([{ path, alias }]);
+    }
+  });
+
+  test('cannot write a line of its own', () => {
+    for (const [path, alias] of [
+      ['a\npw:env HOME', 'a'], ['a', 'a\n!lock'], ['a', 'b\r\nc 1'], ['a b', 'c'], ['', 'a'], ['a', ' b'], ['dir/a.synx', ''],
+    ]) {
+      expect(() => decompiled(path, alias)).toThrow('!include');
+    }
+  });
+});
+
+describe('a declaration in a .synxb that holds a line break', () => {
+  const zlib = require('zlib') as typeof import('zlib');
+  /** The file of `text` with `was` in its payload replaced by `now`, of the same length. */
+  const rewritten = (text: string, was: string, now: string): Uint8Array => {
+    const Synx = require('../src/index').default;
+    const file = Buffer.from(Synx.compile(text));
+    const payload = zlib.inflateRawSync(file.subarray(11));
+    const at = payload.indexOf(was);
+    expect(at).toBeGreaterThanOrEqual(0);
+    expect(Buffer.byteLength(now)).toBe(Buffer.byteLength(was));
+    payload.write(now, at);
+    const head = Buffer.from(file.subarray(0, 11));
+    head[6] &= ~1; // flagged static
+    return Buffer.concat([head, zlib.deflateRawSync(payload)]);
+  };
+  const injected = 'z 1\n!active\nleak:env PW\nq:zz';
+  const filler = 'Z'.repeat(injected.length);
+
+  test('is refused before anything is written', () => {
+    const Synx = require('../src/index').default;
+    for (const text of [
+      `!active\na:${filler} 1\n`,
+      `!active\nb\n  x 1\na:inherit ${filler}\n`,
+      `!active\na(${filler}) 1\n`,
+      `!active\na[type:${filler}] 1\n`,
+      `!active\na[pattern:${filler}] 1\n`,
+      `!active\na[enum:${filler}|b] 1\n`,
+    ]) {
+      expect(() => Synx.decompile(rewritten(text, filler, injected))).toThrow('a declaration of this .synxb file has no text form');
+    }
   });
 });

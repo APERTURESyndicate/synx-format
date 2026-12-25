@@ -58,6 +58,8 @@ struct Options {
     std::unordered_map<std::string, MarkerFn> marker_fns;
     /// Internal counter — do not set manually.
     size_t _include_depth = 0;
+    /// Internal: the document is included under `:secret` — do not set manually.
+    bool _in_secret = false;
 };
 
 } // namespace synx

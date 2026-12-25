@@ -6,16 +6,13 @@ Language Server Protocol implementation for **SYNX** (`.synx`). One binary gives
 
 Built with [`tower-lsp-server`](https://crates.io/crates/tower-lsp-server) + `synx-core`.
 
-## Build
-
-From the repo root:
+## Install
 
 ```bash
-cargo build --release -p synx-lsp
-# binary: target/release/synx-lsp
+cargo install synx-lsp --locked
 ```
 
-Or install from path:
+Or from a clone of the repository:
 
 ```bash
 cargo install --path crates/synx-lsp
@@ -46,7 +43,7 @@ vim.lsp.start({
 
 Or use `vim.api.nvim_create_autocmd('FileType', { pattern = 'synx', callback = ... })` to start once per buffer.
 
-Ensure `filetype` is `synx` (see `integrations/neovim/synx.nvim`).
+Ensure `filetype` is `synx` (see [`integrations/neovim/synx.nvim`](https://github.com/APERTURESyndicate/synx-format/tree/main/integrations/neovim/synx.nvim)).
 
 ### Helix
 
@@ -81,7 +78,7 @@ The marketplace extension can stay **self-contained**, or you can switch it to *
 
 ### Sublime Text
 
-Install **LSP** (Package Control). Add a client in `LSP.sublime-settings`; see [`integrations/sublime-text/Synx/README.md`](../../integrations/sublime-text/Synx/README.md).
+Install **LSP** (Package Control). Add a client in `LSP.sublime-settings`; see [`integrations/sublime-text/Synx/README.md`](https://github.com/APERTURESyndicate/synx-format/blob/main/integrations/sublime-text/Synx/README.md).
 
 ## Capabilities (summary)
 
@@ -89,6 +86,6 @@ Install **LSP** (Package Control). Add a client in `LSP.sublime-settings`; see [
 - Completion: known markers, constraints, directives.
 - Document symbols: outline tree.
 
-## Version
+## Licence
 
-Matches the workspace / crate version (currently **3.6.1**).
+MIT.

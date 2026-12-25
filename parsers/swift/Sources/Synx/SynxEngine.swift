@@ -46,8 +46,9 @@ public enum SynxEngine {
                 // without the depth cap a file that includes itself never ends.
                 if options.includeDepth >= (options.maxIncludeDepth ?? Files.defaultMaxIncludeDepth) { continue }
                 guard let file = root.values[i].string else { continue }
+                let secret = options.inSecret || meta.isSecret
                 guard case .ok(let path) = Files.jail(base, file), Files.sizeError(path) == nil,
-                      case .ok(let included) = Files.include(path, file, options) else { continue }
+                      case .ok(let included) = Files.include(path, file, options, inSecret: secret) else { continue }
                 // perf: the key's `:include` marker takes this result instead of
                 // resolving the file again (each level twice cost 2^depth).
                 preresolved[key] = .array(MArray([.string(file), included]))
@@ -55,7 +56,7 @@ public enum SynxEngine {
                 // that scope gets the masked tree, or `x {password:db}` printed what
                 // `db:secret:include` hid.
                 if includes.position(of: key) == nil {
-                    includes[key] = meta.hasMarker("secret") ? maskSecretValue(included.deepCopy()) : included
+                    includes[key] = secret ? maskSecretValue(included.deepCopy()) : included
                 }
             }
         }
@@ -73,6 +74,7 @@ public enum SynxEngine {
         // safety: every value under `:secret` is masked before any resolution, so
         // no field that names it — `{that_key}`, `:alias`, `:map` — reads the
         // plain text, wherever in the document it stands.
+        spreadItemSecrets(root, &metadata)
         var originals: [String: [String: MValue]] = [:]
         maskSecretLiterals(.object(root), metadata, "", &originals)
 
@@ -83,7 +85,7 @@ public enum SynxEngine {
         let r = Resolver(options: options, root: root, metadata: metadata, includes: includes,
                          preresolved: preresolved, rootSpecial: special)
         r.secretOriginals = originals
-        r.resolve(.object(root), "", 0)
+        r.resolve(.object(root), "", 0, options.inSecret)
 
         if !constraints.isEmpty || !types.isEmpty {
             validateFields(root, constraints, types, options)
@@ -156,6 +158,9 @@ public enum SynxEngine {
             if !parents.isEmpty { inherits.append((key, parents)) }
         }
         if inherits.isEmpty { return }
+        // Root groups marked `:secret`: what is inherited from them stays secret.
+        var secretGroups = Set<[UInt8]>()
+        for (key, meta) in rootMeta where meta.isSecret { secretGroups.insert(Array(key.utf8)) }
         // perf: the declarations nested under each `object.field`, found once.
         // Every inherited field walked the whole table: a chain of 2 000 took
         // more than 40 s.
@@ -197,10 +202,22 @@ public enum SynxEngine {
                 let src = sourceFrom[k] ?? nil
                 let from = src ?? childKey
                 if let m = metadata[MetaPath.segment(from)]?[k] {
-                    if src != nil && !state.charge(metaCost(k, m)) {
+                    if src != nil && !state.charge(metaCost(k, m) + splitCost(merged.get(k), m)) {
                         withinBudget = false
                         break sourceLoop
                     }
+                    top[k] = m
+                }
+                // safety: a copy of a field of a `:secret` group is that field. The
+                // copies were taken before the group was masked and carried no mark
+                // of their own, so the child printed all the parent hid.
+                if let parent = src, secretGroups.contains(Array(parent.utf8)), !(top[k]?.isSecret ?? false) {
+                    if !state.charge(2 * ResolveState.valueCost + k.utf8.count) {
+                        withinBudget = false
+                        break sourceLoop
+                    }
+                    var m = top[k] ?? SynxMeta()
+                    m.markers.insert("secret", at: 0)
                     top[k] = m
                 }
                 if let parent = src {
@@ -208,11 +225,15 @@ public enum SynxEngine {
                     let prefix = MetaPath.segment(parent) + "." + MetaPath.segment(k)
                     for p in nestedIndex[prefix] ?? [] {
                         guard let mm = metadata[p] else { continue }
-                        if !state.charge(metaMapCost(mm) + p.utf8.count) {
+                        let rest = String(decoding: Array(p.utf8).dropFirst(prefix.utf8.count), as: UTF8.self)
+                        var split = 0
+                        if let group = group(below: merged.get(k), rest) {
+                            for (key, m) in mm { split += splitCost(group.get(key), m) }
+                        }
+                        if !state.charge(metaMapCost(mm) + p.utf8.count + split) {
                             withinBudget = false
                             break sourceLoop
                         }
-                        let rest = String(decoding: Array(p.utf8).dropFirst(prefix.utf8.count), as: UTF8.self)
                         nested.append((MetaPath.segment(childKey) + "." + MetaPath.segment(k) + rest, mm))
                     }
                 }
@@ -273,6 +294,102 @@ public enum SynxEngine {
         return cost
     }
 
+    /// What the items of a copied `key:split` text will cost. The text may be one of
+    /// a list or a group that `:random`, `:geo` or `:i18n` picks from first, or a
+    /// default in the chain itself: the longest counts.
+    ///
+    /// safety: `:split` charges what the chain copied, and an inherited text was
+    /// copied before any chain ran: 500 children of one 100 KB list took 750 MB.
+    private static func splitCost(_ value: MValue?, _ meta: SynxMeta) -> Int {
+        guard meta.markers.contains("split") else { return 0 }
+        let sep = Resolver.splitSeparator(meta.markers)
+        func most(_ v: MValue) -> Int {
+            switch v {
+            case .string(let s): return Resolver.splitParts(s, sep).count
+            case .array(let a): return a.items.reduce(0) { max($0, most($1)) }
+            case .object(let o): return o.values.reduce(0) { max($0, most($1)) }
+            default: return 0
+            }
+        }
+        let inChain = meta.markers.reduce(0) { max($0, Resolver.splitParts($1, sep).count) }
+        return max(value.map(most) ?? 0, inChain) * ResolveState.valueCost
+    }
+
+    /// The group the rest of a metadata path (`.a.#0`, or nothing) names in a value.
+    private static func group(below value: MValue?, _ rest: String) -> MObject? {
+        var current = value
+        for seg in MetaPath.segments(rest.utf8.first == 0x2E ? String(rest.dropFirst()) : rest) {
+            if let o = current?.object {
+                current = o.get(seg)
+            } else if let a = current?.array, seg.utf8.first == 0x23,
+                      let i = Int(seg.dropFirst()), i >= 0, i < a.items.count {
+                current = a.items[i]
+            } else {
+                return nil
+            }
+        }
+        return current?.object
+    }
+
+    // MARK: - :secret on a dash line
+
+    /// The object a metadata path names.
+    private static func object(at path: String, _ root: MObject) -> MObject? {
+        var current = root
+        let segs = MetaPath.segments(path)
+        var i = 0
+        while i < segs.count {
+            guard var v = current.get(segs[i]) else { return nil }
+            if let arr = v.array {
+                // A list is on a path only through one of its items.
+                i += 1
+                guard i < segs.count, segs[i].utf8.first == 0x23,
+                      let idx = Int(segs[i].dropFirst()), idx >= 0, idx < arr.items.count else { return nil }
+                v = arr.items[idx]
+            }
+            guard let o = v.object else { return nil }
+            current = o
+            i += 1
+        }
+        return current
+    }
+
+    /// A head without a value is an empty group, or with a type what that type
+    /// makes of an empty text: `- db(object):secret` is `""`.
+    private static func isEmptyHead(_ v: MValue, _ hint: String?) -> Bool {
+        switch v {
+        case .object(let o): return o.count == 0
+        case .string(let s): return s.isEmpty
+        case .int(let n): return hint == "int" && n == 0
+        case .float(let f): return hint == "float" && f == 0
+        case .bool(let b): return hint == "bool" && !b
+        default: return false
+        }
+    }
+
+    /// safety: every line under the dash belongs to the item, so in `- db:secret`
+    /// / `    pass hunter2` the marker had nothing to hide — `db` is an empty
+    /// group — and `pass`, written as if it were in `db`, was printed. Each key of
+    /// such an item is given the marker itself, first in its chain.
+    private static func spreadItemSecrets(_ root: MObject, _ metadata: inout SynxMetadataTree) {
+        let items = metadata.entries.filter { e in
+            e.key.bytesContains(".#") && e.value.entries.contains { $0.value.isOnlySecret }
+        }.map { $0.key }
+        for path in items {
+            guard let item = object(at: path, root), var mm = metadata[path], item.count > 0,
+                  let opens = mm[item.keys[0]], opens.isOnlySecret,
+                  isEmptyHead(item.values[0], opens.typeHint) else { continue }
+            for i in 1..<item.count {
+                var declared = mm[item.keys[i]] ?? SynxMeta()
+                if !declared.isSecret {
+                    declared.markers.insert("secret", at: 0)
+                    mm[item.keys[i]] = declared
+                }
+            }
+            metadata[path] = mm
+        }
+    }
+
     // MARK: - :secret pre-pass
 
     /// The `:secret` pre-pass: every value under `:secret` is masked before any
@@ -288,7 +405,7 @@ public enum SynxEngine {
                                    _ originals: inout [String: [String: MValue]]) {
         guard let map = value.object else { return }
         if let mm = metadata[path] {
-            for (key, meta) in mm where meta.hasMarker("secret") {
+            for (key, meta) in mm where meta.isSecret {
                 guard let i = map.find(key) else { continue }
                 let v = map.values[i]
                 if v.isSecret || v.isNull { continue }
@@ -307,8 +424,14 @@ public enum SynxEngine {
     static func maskSecretSubtree(_ child: MValue, _ metadata: SynxMetadataTree, _ path: String,
                                   _ originals: inout [String: [String: MValue]]) {
         if let arr = child.array {
-            for (idx, item) in arr.items.enumerated() where item.object != nil {
-                maskSecretLiterals(item, metadata, Resolver.itemPath(path, idx), &originals)
+            for (idx, item) in arr.items.enumerated() {
+                if item.object != nil {
+                    maskSecretLiterals(item, metadata, Resolver.itemPath(path, idx), &originals)
+                } else if item.string != nil, let mm = metadata[Resolver.itemPath(path, idx)] {
+                    // `- token:secret hunter2` with nothing under it is a text and
+                    // has no turn of its own: it stays masked.
+                    if mm.entries.contains(where: { $0.value.isSecret }) { arr.items[idx] = maskSecretValue(item) }
+                }
             }
         } else {
             maskSecretLiterals(child, metadata, path, &originals)
@@ -340,7 +463,7 @@ public enum SynxEngine {
                 if let s = map.values[i].string {
                     already = s.bytesHasPrefix("CONSTRAINT_ERR:") || s.bytesHasPrefix("TYPE_ERR:")
                 }
-                if !already, let err = Constraints.violation(key, map.values[i], c) {
+                if !already, let err = Constraints.violation(key, map.values[i], c, inSecret: options.inSecret) {
                     report(options, err)
                     map.values[i] = .string(err)
                 }
@@ -406,6 +529,32 @@ final class ResolveState: @unchecked Sendable {
     var reads = 0
     var readBytes = 0
     var expansion = 0
+    /// Lock path to whether `:once` may use it, decided once.
+    var locks: [String: Bool] = [:]
+    /// `:once` values of a lock that may not be used: for this resolve only.
+    var unsaved: [String: [String: String]] = [:]
+
+    /// safety: a `.synx.lock` that is a link, or one of several names of a
+    /// file, had another file of the user's read as values and written over.
+    /// A lock whose link count cannot be told is not used either.
+    func mayUse(_ lock: URL) -> Bool {
+        // why: only a refusal is remembered. A lock that was usable, or not there,
+        // may be a link by the time it is opened: it is looked at before each one.
+        if locks[lock.path] == false { return false }
+        var usable = false
+        do {
+            // Does not follow a symlink.
+            let a = try FileManager.default.attributesOfItem(atPath: lock.path)
+            usable = (a[.type] as? FileAttributeType) == .typeRegular
+                && (a[.referenceCount] as? NSNumber)?.intValue == 1
+        } catch let e as CocoaError {
+            usable = e.code == .fileReadNoSuchFile || e.code == .fileNoSuchFile
+        } catch {
+            usable = false
+        }
+        if !usable { locks[lock.path] = false }
+        return usable
+    }
 
     /// Take `bytes` from the expansion budget; false once it is spent (and it stays spent).
     func charge(_ bytes: Int) -> Bool {
@@ -511,7 +660,8 @@ final class Resolver {
 
     /// One pass in document order: each key's subtree, then the key's own markers
     /// — a marker sees every key before it resolved, at any depth — then `{…}`.
-    func resolve(_ value: MValue, _ path: String, _ depth: Int) {
+    /// `inSecret`: the object lies in a group under `:secret`.
+    func resolve(_ value: MValue, _ path: String, _ depth: Int, _ inSecret: Bool) {
         guard let map = value.object else { return }
         if depth >= SynxEngine.maxResolveDepth {
             for i in 0..<map.count { map.values[i] = .string(ResolveState.nestingErr) }
@@ -523,7 +673,9 @@ final class Resolver {
         var originals: [String: MValue]? = nil
         if !secretOriginals.isEmpty, let o = secretOriginals.removeValue(forKey: path) { originals = o }
         for i in 0..<count {
+            var childInSecret = inSecret
             if originals != nil, let original = originals!.removeValue(forKey: map.keys[i]) {
+                childInSecret = true
                 map.values[i] = original
                 // Secrets nested in it stay masked until their own turn.
                 if original.isObjectOrArray {
@@ -535,14 +687,14 @@ final class Resolver {
                 let childPath = Resolver.childPath(path, map.keys[i])
                 if let arr = child.array {
                     for (idx, item) in arr.items.enumerated() where item.object != nil {
-                        resolve(item, Resolver.itemPath(childPath, idx), depth + 1)
+                        resolve(item, Resolver.itemPath(childPath, idx), depth + 1, childInSecret)
                     }
                 } else {
-                    resolve(child, childPath, depth + 1)
+                    resolve(child, childPath, depth + 1, childInSecret)
                 }
             }
             guard let meta = mm?[map.keys[i]] else { continue }
-            applyMarkers(map, i, meta, path, depth)
+            applyMarkers(map, i, meta, path, depth, inSecret)
         }
         for i in 0..<count {
             guard let s = map.values[i].string, s.utf8.contains(0x7B) else { continue }
@@ -657,8 +809,10 @@ enum Files {
     }
 
     /// Path sandbox (Rust `jail_path`).
-    static func jail(_ base: String, _ filePath: String) -> Outcome<URL> {
-        let quoted = "'\(filePath)'"
+    static func jail(_ base: String, _ filePath: String, shown: String? = nil) -> Outcome<URL> {
+        // The path in the error text is `shown`.
+        let shown = shown ?? filePath
+        let quoted = "'\(shown)'"
         if filePath.utf8.first == 0x2F || filePath.utf8.first == 0x5C {
             return .err("SECURITY: rooted paths are not allowed: \(quoted)")
         }
@@ -672,7 +826,7 @@ enum Files {
         // safety: `NUL`, `con.txt` or `COM1` in any directory opens a device;
         // synx-core reaches the disk through a verbatim path, where these are
         // ordinary missing files.
-        if hasDeviceName(filePath) { return .err("file not found: \(filePath)") }
+        if hasDeviceName(filePath) { return .err("file not found: \(shown)") }
         #endif
         let segments = Array(filePath.utf8).split(omittingEmptySubsequences: false, whereSeparator: { $0 == 0x2F || $0 == 0x5C })
         // A base that cannot be resolved refuses instead of jailing nothing.
@@ -793,7 +947,7 @@ enum Files {
     /// safety: the depth cap alone let `a:include self.synx` / `b:include
     /// self.synx` resolve 2^16 times — minutes for a three-line file. A cycle
     /// now stops at its first repeat, and the budget bounds an acyclic fan-out.
-    static func include(_ url: URL, _ shown: String, _ options: SynxOptions) -> Outcome<MValue> {
+    static func include(_ url: URL, _ shown: String, _ options: SynxOptions, inSecret: Bool = false) -> Outcome<MValue> {
         let state = options.state!
         #if os(Windows)
         let id = url.standardizedFileURL.path.lowercased()
@@ -808,18 +962,19 @@ enum Files {
         state.chain.append(id)
         defer { state.chain.removeLast() }
         switch readBudgeted(url, ctx: shown, state) {
-        case .ok(let text): return .ok(loadSynx(text, url, options))
+        case .ok(let text): return .ok(loadSynx(text, url, options, inSecret: inSecret))
         case .err(let e): return .err(e)
         }
     }
 
     /// Parse, and resolve an `!active` file with the include depth bumped.
-    static func loadSynx(_ text: String, _ file: URL, _ options: SynxOptions) -> MValue {
+    static func loadSynx(_ text: String, _ file: URL, _ options: SynxOptions, inSecret: Bool) -> MValue {
         let (root, parsed) = SynxParser.parseTree(text)
         var result = parsed
         if result.mode == .active {
             var child = options
             child.includeDepth += 1
+            child.inSecret = inSecret
             child.basePath = file.deletingLastPathComponent().path
             SynxEngine.resolveTree(root, &result, options: child)
         }
@@ -832,7 +987,7 @@ enum Files {
         let base = options.basePath ?? "."
         for inc in directives {
             guard case .ok(let path) = jail(base, inc.path), sizeError(path) == nil,
-                  case .ok(let included) = include(path, inc.path, options) else { continue }
+                  case .ok(let included) = include(path, inc.path, options, inSecret: options.inSecret) else { continue }
             map[inc.alias] = included
         }
         return map
@@ -851,9 +1006,28 @@ enum Files {
             .contains { $0.elementsEqual([0x2E, 0x2E]) }
     }
 
+    /// Where `!use` may read `file`: its real path, nothing when there is no
+    /// such file, or `escapes` when a link leads it out of the base directory.
+    /// safety: a link in `synx_packages` had any file of the user's read as a
+    /// package. A host that names a packages path vouches for what is in it.
+    private static func packageFile(_ file: URL, _ options: SynxOptions) -> (file: URL?, escapes: Bool) {
+        let real = canonical(file)
+        if options.packagesPath == nil {
+            guard let real else { return (nil, false) }
+            let b = options.basePath ?? "."
+            guard let jail = canonical(URL(fileURLWithPath: b.isEmpty ? "." : b)), startsWith(real, jail) else {
+                return (nil, true)
+            }
+        }
+        let found = real ?? file
+        var isDir: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: found.path, isDirectory: &isDir)
+        return (exists && !isDir.boolValue ? found : nil, false)
+    }
+
     /// `main` / `entry` of `synx-pkg.synx`, if the manifest names a contained one.
-    private static func manifestMain(_ pkgDir: URL) -> URL? {
-        guard case .ok(let text) = read(pkgDir.appendingPathComponent("synx-pkg.synx"), ctx: "") else { return nil }
+    private static func manifestMain(_ manifest: URL, _ pkgDir: URL, _ state: ResolveState) -> URL? {
+        guard sizeError(manifest) == nil, case .ok(let text) = readBudgeted(manifest, ctx: "", state) else { return nil }
         for line in splitBytes(text, 0x0A) {
             let t = line.rustTrimmed
             for prefix in ["main ", "entry "] where t.bytesHasPrefix(prefix) {
@@ -872,13 +1046,23 @@ enum Files {
         if options.includeDepth >= (options.maxIncludeDepth ?? defaultMaxIncludeDepth) { return map }
         let pkgRoot = URL(fileURLWithPath: options.basePath ?? ".")
             .appendingPathComponent(options.packagesPath ?? "./synx_packages")
-        for ud in directives where isContainedRelative(ud.package) {
+        for ud in directives {
+            // safety: the alias becomes a key of the document.
+            if !isContainedRelative(ud.package) || ["__proto__", "constructor", "prototype"].contains(ud.alias) { continue }
             let pkgDir = pkgRoot.appendingPathComponent(ud.package)
-            let entry = manifestMain(pkgDir) ?? pkgDir.appendingPathComponent("src").appendingPathComponent("main.synx")
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: entry.path, isDirectory: &isDir), !isDir.boolValue,
-                  sizeError(entry) == nil, case .ok(let included) = include(entry.resolvingSymlinksInPath(), ud.package, options)
-            else { continue }
+            let manifest = packageFile(pkgDir.appendingPathComponent("synx-pkg.synx"), options)
+            let named = manifest.file.flatMap { manifestMain($0, pkgDir, options.state!) }
+            let entry = manifest.escapes
+                ? manifest
+                : packageFile(named ?? pkgDir.appendingPathComponent("src").appendingPathComponent("main.synx"), options)
+            if entry.escapes {
+                // why: said, unlike a package that is not there: a linked package
+                // used to load, and `packagesPath` is the way to have it again.
+                map[ud.alias] = .string("INCLUDE_ERR: SECURITY: package path escapes base directory: '\(ud.package)'")
+                continue
+            }
+            guard let file = entry.file, sizeError(file) == nil,
+                  case .ok(let included) = include(file, ud.package, options, inSecret: options.inSecret) else { continue }
             map[ud.alias] = included
         }
         return map

@@ -766,11 +766,7 @@ impl ReaderCore {
             let mut block_start: Option<usize> = None;
             let mut block_end: Option<usize> = None;
             let mut block_first_no = 0usize;
-            loop {
-                let next = match self.read_line(text) {
-                    Some(l) => l,
-                    None => break,
-                };
+            while let Some(next) = self.read_line(text) {
                 if next.raw(text).trim().is_empty() {
                     continue;
                 }
@@ -904,21 +900,14 @@ impl ReaderCore {
         } else {
             // §7 — inline fields, positionally matched against non-block fields.
             let mut inline_fields = fl.fields.iter().filter(|f| !f.block);
-            let mut parts = PartSplitter::new(record_line);
+            let parts = PartSplitter::new(record_line);
             let mut part_count = 0usize;
-            loop {
-                let part = match parts.next() {
-                    Some(p) => p,
-                    None => break,
-                };
+            for part in parts {
                 part_count += 1;
-                match inline_fields.next() {
-                    Some(field) => {
-                        let value = cast_part(field, part, index, line_no, &mut diagnostics);
-                        obj.insert(field.name.clone(), value);
-                    }
-                    // §7.3 — surplus parts are discarded but still counted.
-                    None => {}
+                // §7.3 — surplus parts are discarded but still counted.
+                if let Some(field) = inline_fields.next() {
+                    let value = cast_part(field, part, index, line_no, &mut diagnostics);
+                    obj.insert(field.name.clone(), value);
                 }
             }
             let mut missing = 0usize;
@@ -2312,9 +2301,11 @@ fn validate_writable_fields(fields: &[FieldDecl]) -> Result<(), SynxlError> {
 }
 
 /// §14.3 — a block value that has no rendering: a key that is not a SYNX
-/// key, a list item with a line break in it, or a list directly inside a list. Written anyway, each
-/// reads back as something else, and a line break puts text at the start of
-/// a line — where a reader takes it for the next record.
+/// key, a list item with a line break in it, a list or an empty object
+/// directly inside a list, or an item that ends with an empty group and has
+/// another after it. Written anyway, each reads back as something else, and a
+/// line break puts text at the start of a line — where a reader takes it for
+/// the next record.
 fn unwritable_in_block(value: &Value, depth: usize) -> Option<&'static str> {
     if depth > MAX_WRITE_DEPTH {
         return None;
@@ -2333,15 +2324,25 @@ fn unwritable_in_block(value: &Value, depth: usize) -> Option<&'static str> {
             None
         }
         Value::Array(items) => {
-            for item in items {
+            for (at, item) in items.iter().enumerate() {
                 match item {
                     Value::Array(_) => return Some("a list holds a list directly"),
-                    Value::String(s) | Value::Secret(s) if s.contains('\n') || s.contains('\r') => {
-                        return Some("a list item contains a line break")
-                    }
+                    // An item is an object by the lines under its dash; a
+                    // dash alone is no item, and `[{}, 1]` came back as `[1]`.
+                    Value::Object(map) if map.is_empty() => return Some("a list holds an empty object"),
+                    // Only an `LF` ends a line (§3.2): `- a\rb` is one item,
+                    // and was refused though a document had held it.
+                    Value::String(s) if s.contains('\n') => return Some("a list item contains a line break"),
                     Value::Object(_) => {
                         if let Some(why) = unwritable_in_block(item, depth + 1) {
                             return Some(why);
+                        }
+                        // spec: a key without a value is a list when the next
+                        // line is a `- ` line, wherever that line stands
+                        // (§8.5.2): `[{"b": {}}, 1]` came back with a list
+                        // for `b`.
+                        if at + 1 < items.len() && item_ends_open(item, depth + 1) {
+                            return Some("a list item ends with an empty group and another item follows");
                         }
                     }
                     _ => {}
@@ -2352,6 +2353,32 @@ fn unwritable_in_block(value: &Value, depth: usize) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// Whether the last line written for this value is the key of an empty group.
+fn ends_open(value: &Value, depth: usize) -> bool {
+    if depth > MAX_WRITE_DEPTH {
+        return false;
+    }
+    match value {
+        Value::Object(map) => {
+            let order = KeyOrder::of(map);
+            let last = order.len().checked_sub(1).and_then(|n| order.at(n)).and_then(|at| map.get_index(at));
+            last.is_none_or(|(_, last)| ends_open(last, depth + 1))
+        }
+        Value::Array(items) => items.last().is_some_and(|last| item_ends_open(last, depth + 1)),
+        _ => false,
+    }
+}
+
+/// [`ends_open`] for a list item, whose head key is not where it sorts.
+fn item_ends_open(item: &Value, depth: usize) -> bool {
+    let Value::Object(map) = item else { return false };
+    let order = KeyOrder::of(map);
+    let (head, repeat_head) = dash_head(map, &order);
+    let last = (0..order.len()).rev().find(|n| *n != head || repeat_head);
+    last.and_then(|n| order.at(n)).and_then(|at| map.get_index(at)).is_some_and(|(_, last)| ends_open(last, depth + 1))
+}
+
 fn write_group(
     out: &mut String,
     fields: &[FieldDecl],
@@ -2359,43 +2386,104 @@ fn write_group(
 ) -> Result<(), SynxlError> {
     validate_writable_fields(fields)?;
 
+    // perf: which columns become blocks is known only after every record, so
+    // the records were gone through once to ask, and again to write. Nearly
+    // always none does: the rows are written as declared, and only when a
+    // value on the way asks for a block is that thrown away and the columns
+    // looked at one by one.
+    let declared: Vec<bool> = fields.iter().map(|f| f.block).collect();
+    if declared.iter().any(|b| !b) {
+        let start = out.len();
+        if let Ok(true) = write_rows(out, fields, &declared, records, true) {
+            return Ok(());
+        }
+        out.truncate(start);
+    }
+
+    // Does this value ask for a block? (§14.3)
+    let at = |r: &'_ Value, i: usize| needs_block(cell(r, i, &fields[i].name), fields[i].type_name());
+
     // §14.3 — a value that cannot live inline is promoted, which is a property
     // of the whole column: block-ness is declared once, in the field list.
-    let mut block: Vec<bool> = fields
-        .iter()
-        .map(|f| {
-            f.block
-                || records.iter().any(|r| {
-                    r.as_object()
-                        .and_then(|m| m.get(&f.name))
-                        .map(|v| needs_block(v, f.type_name()))
-                        .unwrap_or(false)
-                })
-        })
-        .collect();
+    let mut block = declared;
+    let mut bare: Vec<usize> = Vec::new();
+    for i in 0..fields.len() {
+        if block[i] || !records.iter().any(|r| at(r, i)) {
+            continue;
+        }
+        // A text that holds both quote characters may still be read as it
+        // stands; everything else that asks for a block needs one.
+        let stands = records.iter().filter(|r| at(r, i)).all(|r| {
+            matches!(cell(r, i, &fields[i].name), Value::String(s) if may_stand_bare(s, fields[i].type_name()))
+        });
+        if stands {
+            bare.push(i);
+        } else {
+            block[i] = true;
+        }
+    }
+
+    // The columns of one record that stay on its line with `block` as it is.
+    let line_of = |r: &'_ Value, block: &[bool]| -> bool {
+        let columns: Vec<(&Value, Option<&str>)> = (0..fields.len())
+            .filter(|i| !block[*i])
+            .map(|i| (cell(r, i, &fields[i].name), fields[i].type_name()))
+            .collect();
+        line_reads_back(&columns)
+    };
+    let with = |block: &[bool], columns: &[usize]| -> Vec<bool> {
+        let mut out = block.to_vec();
+        for i in columns {
+            out[*i] = true;
+        }
+        out
+    };
+
+    if !bare.is_empty() {
+        // Such a column is promoted, unless a block would lose part of a value
+        // (§14.1): then it stays on the line if every line reads back so, with
+        // the other such columns in blocks or, failing that, beside it.
+        let promoted: Vec<usize> = bare
+            .iter()
+            .copied()
+            .filter(|i| {
+                records.iter().all(|r| block_keeps(cell(r, *i, &fields[*i].name)))
+            })
+            .collect();
+        let reads = |block: &[bool]| records.iter().all(|r| line_of(r, block));
+        let moved = with(&block, &promoted);
+        block = if promoted.len() == bare.len() || reads(&moved) {
+            moved
+        } else if reads(&block) {
+            block
+        } else {
+            with(&block, &bare)
+        };
+    }
 
     // §5.3.4 — arity 0 is a hard error, so promotion must leave one column
-    // inline. The candidate must be a declared-inline column none of whose
-    // values contain `LF`, `CR`, or `;`; such a value survives as an unquoted
-    // part byte-for-byte, losing at most significant edge whitespace, which
-    // §14.1's scope note already exempts. One always exists for a document
-    // that came from a parse — an inline part can hold none of those bytes.
-    //
-    // If none exists (only reachable for a programmatically built value), the
-    // value has no rendering at all: §14.3 requires rejecting it loudly, and
-    // emitting the zero-arity document anyway would be the forbidden half of
-    // that rule — a document this crate's own parser refuses.
-    if !fields.is_empty() && block.iter().all(|b| *b) {
-        let candidate = (0..fields.len()).filter(|i| !fields[*i].block).find(|i| {
-            !records.iter().any(|r| {
-                matches!(
-                    r.as_object().and_then(|m| m.get(&fields[*i].name)),
-                    Some(Value::String(s))
-                        if s.contains('\n') || s.contains('\r') || s.contains(';')
-                )
-            })
+    // inline: the first whose every text is read back when it is alone on the
+    // line. §7.4 offers no escapes, so there may be none (only for a value
+    // built by a program: a parsed one stood on a line already). It has no
+    // rendering then, and §14.3 requires rejecting it loudly rather than
+    // emitting a document this crate's own parser refuses or reads differently.
+    if block.iter().all(|b| *b) {
+        let alone = (0..fields.len()).find(|i| {
+            !fields[*i].block
+                && records.iter().all(|r| {
+                    let value = cell(r, *i, &fields[*i].name);
+                    let fits = match value {
+                        Value::Object(_) | Value::Array(_) => false,
+                        Value::String(s) => !s.contains('\n'),
+                        _ => true,
+                    };
+                    // perf: only this column is on the line, so only this one
+                    // is looked at. Going through all of them for each cost
+                    // fields × fields × records.
+                    fits && line_reads_back(&[(value, fields[*i].type_name())])
+                })
         });
-        match candidate {
+        match alone {
             Some(i) => block[i] = false,
             None => {
                 return Err(SynxlError::new(
@@ -2407,6 +2495,31 @@ fn write_group(
         }
     }
 
+    write_rows(out, fields, &block, records, false).map(|_| ())
+}
+
+/// The value a record has for field `i`, null when it has none.
+///
+/// perf: a record read from SYNXL, or built row by row, has its fields where
+/// the list has them. Finding each by its hash was two thirds of the time a
+/// large document took to write.
+fn cell<'a>(record: &'a Value, i: usize, name: &str) -> &'a Value {
+    let Some(map) = record.as_object() else { return &Value::Null };
+    match map.get_index(i) {
+        Some((key, value)) if key == name => value,
+        _ => map.get(name).unwrap_or(&Value::Null),
+    }
+}
+
+/// The field list and the records, the columns in `block` as blocks. With
+/// `judge`, `false` as soon as a value of another column asks for a block.
+fn write_rows(
+    out: &mut String,
+    fields: &[FieldDecl],
+    block: &[bool],
+    records: &[Value],
+    judge: bool,
+) -> Result<bool, SynxlError> {
     out.push_str("!fields ");
     for (i, field) in fields.iter().enumerate() {
         if i > 0 {
@@ -2416,45 +2529,45 @@ fn write_group(
     }
     out.push('\n');
 
+    let hints: Vec<Option<&str>> = fields.iter().map(FieldDecl::type_name).collect();
+    let mut cells: Vec<&Value> = Vec::with_capacity(fields.len());
     for record in records {
-        let map = record.as_object();
+        cells.clear();
+        cells.extend(fields.iter().enumerate().map(|(i, f)| cell(record, i, &f.name)));
         // §7.2 — an all-null record is written as the single token `;`, which
         // is arity-independent and diagnostic-free. Joining empty parts would
         // produce an invisible line at arity 1 and a `MissingFields` at 3.
-        let all_null = fields.iter().enumerate().all(|(i, f)| {
-            block[i]
-                || map
-                    .and_then(|m| m.get(&f.name))
-                    .map(writes_as_empty)
-                    .unwrap_or(true)
-        });
-        if all_null {
+        if cells.iter().zip(block).all(|(value, block)| *block || writes_as_empty(value)) {
             out.push(';');
         } else {
             let mut first = true;
-            for (i, field) in fields.iter().enumerate() {
+            for (i, value) in cells.iter().enumerate() {
                 if block[i] {
                     continue;
+                }
+                if judge && needs_block(value, hints[i]) {
+                    return Ok(false);
                 }
                 if !first {
                     out.push_str("; ");
                 }
                 first = false;
-                let value = map.and_then(|m| m.get(&field.name)).unwrap_or(&Value::Null);
-                write_inline(out, value, field.type_name());
+                write_inline(out, value, hints[i]);
+            }
+            // §3.2 — a `CR` at the end would join the `LF` into a line ending.
+            // The reader trims the space that keeps them apart.
+            if out.ends_with('\r') {
+                out.push(' ');
             }
         }
         out.push('\n');
 
         for (i, field) in fields.iter().enumerate() {
-            if !block[i] {
+            let value = cells[i];
+            // §9.2 — an absent block field needs no lines at all.
+            if !block[i] || value.is_null() {
                 continue;
             }
-            let value = match map.and_then(|m| m.get(&field.name)) {
-                Some(v) if !v.is_null() => v,
-                // §9.2 — an absent block field needs no lines at all.
-                _ => continue,
-            };
             if let Some(why) = unwritable_in_block(value, 0) {
                 return Err(SynxlError::new(
                     SynxlErrorKind::Unwritable,
@@ -2472,7 +2585,7 @@ fn write_group(
             write_named_entry(out, &field.name, value, 2, 0);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn write_field_decl(out: &mut String, field: &FieldDecl, block: bool) {
@@ -2546,14 +2659,94 @@ fn needs_block(value: &Value, hint: Option<&str>) -> bool {
         Value::Secret(_) => false,
         Value::String(s) => {
             s.contains('\n')
-                || s.contains('\r')
                 // Quoting has no escapes (§7.4/§16.5), so a value that needs
                 // quoting and contains both quote characters — the `;` + quote
                 // case of §14.3 among others — has to be promoted.
                 || (inline_needs_quote(s, hint) && pick_quote(s).is_none())
         }
-        _ => false,
+        // A block field has no type to cast by (§5.3.2).
+        _ => !type_takes(value, hint),
     }
+}
+
+/// Does a column of this type read a number or a bool as a value at all?
+///
+/// §8.2 — what does not cast comes back as null: `1.5` in an `int` column was
+/// written there and lost, and so was `7.0`, which is a whole number.
+fn type_takes(value: &Value, hint: Option<&str>) -> bool {
+    match (value, hint) {
+        (Value::Bool(_), Some("int" | "float")) | (Value::Int(_), Some("bool")) => false,
+        (Value::Float(f), Some("int")) => !f.is_finite() || whole(*f).is_some(),
+        (Value::Float(f), Some("bool")) => !f.is_finite(),
+        _ => true,
+    }
+}
+
+/// The integer this float is, if it is one.
+fn whole(f: f64) -> Option<i64> {
+    // `i64::MAX as f64` rounds up to 2^63, the first float past the range.
+    (f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64).then_some(f as i64)
+}
+
+/// Could this text, which no quoting can hold, stand on a record line as it is?
+///
+/// §7.1 step 3 reads a quote that does not close its part as an ordinary
+/// character. Whether it closes depends on the fields after it — `'x "q"` next
+/// to `1'` is one quoted part — so the line itself has the last word: see
+/// [`line_reads_back`].
+fn may_stand_bare(s: &str, hint: Option<&str>) -> bool {
+    !s.contains('\n')
+        && !s.contains(';')
+        && trim_wsp(s) == s
+        && cast_keeps_string(s, hint)
+}
+
+/// Is a block field the place for this inline value (§14.3)? Not for a text
+/// with whitespace at its edges or a bare `CR` that holds both quotes: a `|+`
+/// body drops them, and quotes are the last resort.
+fn block_keeps(value: &Value) -> bool {
+    match value {
+        Value::String(s) => match string_token(s) {
+            StringToken::Bare | StringToken::Crowded => true,
+            StringToken::Quoted(_) => pick_quote(s).is_some(),
+            StringToken::None => body_keeps(s),
+        },
+        _ => true,
+    }
+}
+
+/// Is a record line read as exactly these fields?
+fn line_reads_back(columns: &[(&Value, Option<&str>)]) -> bool {
+    if columns.iter().all(|(value, _)| writes_as_empty(value)) {
+        return true; // §7.2 — written as `;`
+    }
+    let mut line = String::new();
+    let mut texts = Vec::with_capacity(columns.len());
+    for (i, (value, hint)) in columns.iter().enumerate() {
+        if i > 0 {
+            line.push_str("; ");
+        }
+        let from = line.len();
+        write_inline(&mut line, value, *hint);
+        texts.push(from..line.len());
+    }
+    // §3.3 an indented line is block content, §3.5 a comment is nothing, §4 `!`
+    // is a directive.
+    if line.starts_with(char::is_whitespace)
+        || line.starts_with('#')
+        || line.starts_with("//")
+        || line.starts_with('!')
+    {
+        return false;
+    }
+    let mut parts = PartSplitter::new(&line);
+    columns.iter().zip(texts).all(|((value, hint), text)| {
+        parts.next().is_some_and(|part| match value {
+            // What stands without quotes is cast by the column's type (§8).
+            Value::String(s) => part.text == s.as_str() && (part.quoted || cast_keeps_string(s, *hint)),
+            _ => part.text == &line[text] && type_takes(value, *hint),
+        })
+    }) && parts.next().is_none()
 }
 
 /// Would this string be misread if written as a bare inline part? (§14.3)
@@ -2568,20 +2761,29 @@ fn inline_needs_quote(s: &str, hint: Option<&str>) -> bool {
         || s.starts_with(char::is_whitespace)
         || s.ends_with(char::is_whitespace)
         || s.contains(';')
+        // A `CR` is ordinary content of an inline part (only `CRLF` ends a
+        // line, §3.2) and quotes carry it; a `|+` body cannot hold one.
+        || s.contains('\r')
         || s.starts_with('#')
         || s.starts_with("//")
         || s.starts_with('!')
         // A leading quote would make §7.1 step 2 read the part as quoted.
         || s.starts_with('"')
         || s.starts_with('\'')
-        || match hint {
-            // A typed column casts what it reads (§8.2), so an unquoted `N/A`
-            // in an `int` column comes back as null with a `CastFailed`. §7.4
-            // exempts quoted parts from casting, so quoting is what preserves
-            // the string.
-            Some(h) => !typed_cast_keeps_string(s, h),
-            None => !auto_cast_keeps_string(s),
-        }
+        // A typed column casts what it reads (§8.2), so an unquoted `N/A`
+        // in an `int` column comes back as null with a `CastFailed`. §7.4
+        // exempts quoted parts from casting, so quoting is what preserves
+        // the string.
+        || !cast_keeps_string(s, hint)
+}
+
+/// Does the cast an unquoted part gets in a column of this type give back
+/// the string `s` itself?
+fn cast_keeps_string(s: &str, hint: Option<&str>) -> bool {
+    match hint {
+        Some(h) => typed_cast_keeps_string(s, h),
+        None => auto_cast_keeps_string(s),
+    }
 }
 
 /// Does `cast_typed_checked(s, hint)` give back the string `s` itself?
@@ -2649,7 +2851,10 @@ fn write_inline(out: &mut String, value: &Value, hint: Option<&str>) {
             let mut buf = itoa::Buffer::new();
             out.push_str(buf.format(*n));
         }
-        Value::Float(f) => write_float(out, *f),
+        Value::Float(f) => match whole(*f) {
+            Some(n) if hint == Some("int") => out.push_str(itoa::Buffer::new().format(n)),
+            _ => write_float(out, *f),
+        },
         // safety: masked, as in the block writer and `to_json`. An inline
         // column used to carry the secret itself into the written dataset.
         Value::Secret(_) => {
@@ -2693,7 +2898,14 @@ fn write_float(out: &mut String, f: f64) {
     if !f.is_finite() {
         return;
     }
-    // perf: formatted straight into `out` — no String per float.
+    // perf: `ryu` gives the same digits several times faster. It writes the
+    // very large and the very small with an exponent; those go on below.
+    let mut buf = ryu::Buffer::new();
+    let short = buf.format_finite(f);
+    if !short.as_bytes().contains(&b'e') {
+        out.push_str(short);
+        return;
+    }
     let start = out.len();
     {
         use std::fmt::Write as _;
@@ -2840,7 +3052,7 @@ fn write_named_entry(out: &mut String, key: &str, value: &Value, indent: usize, 
 pub(crate) fn write_synx_declared(out: &mut String, root: &Value, metadata: &Map<crate::value::MetaMap>) {
     if let Value::Object(map) = root {
         let mut path = String::new();
-        write_declared_object(out, map, metadata, &mut path, 0, 0);
+        write_declared_object(out, map, metadata, &mut path, false, 0, 0);
     }
 }
 
@@ -2849,6 +3061,7 @@ fn write_declared_object(
     map: &Map,
     metadata: &Map<crate::value::MetaMap>,
     path: &mut String,
+    in_item: bool,
     indent: usize,
     depth: usize,
 ) {
@@ -2862,7 +3075,7 @@ fn write_declared_object(
     };
     let names = KeyNames::of(map);
     for ((key, value), meta) in map.iter().zip(declared) {
-        write_declared_entry(out, key, names.name(key), meta, value, metadata, path, indent, depth);
+        write_declared_entry(out, key, names.name(key), meta, value, metadata, path, in_item, indent, depth);
     }
 }
 
@@ -2918,6 +3131,7 @@ fn write_declared_entry(
     value: &Value,
     metadata: &Map<crate::value::MetaMap>,
     path: &mut String,
+    in_item: bool,
     indent: usize,
     depth: usize,
 ) {
@@ -2930,7 +3144,7 @@ fn write_declared_entry(
     let args = meta.map_or(&[][..], |m| m.args.as_slice());
     let empty_list = matches!(value, Value::Array(items) if items.is_empty());
     if meta.is_none() && !empty_list {
-        write_declared_body(out, key, &header, args, meta, value, metadata, path, indent, depth);
+        write_declared_body(out, key, &header, args, meta, value, metadata, path, in_item, indent, depth);
         return;
     }
     // spec: a key keeps the declarations of its first line and the value of
@@ -2951,12 +3165,12 @@ fn write_declared_entry(
         }
         _ => {
             let mut chunk = String::new();
-            write_declared_body(&mut chunk, key, &header, args, meta, value, metadata, path, 0, depth);
+            write_declared_body(&mut chunk, key, &header, args, meta, value, metadata, path, in_item, 0, depth);
             declaration_reads_back(&chunk, name, value)
         }
     };
     if reads_back {
-        write_declared_body(out, key, &header, args, meta, value, metadata, path, indent, depth);
+        write_declared_body(out, key, &header, args, meta, value, metadata, path, in_item, indent, depth);
         return;
     }
     if meta.is_some() {
@@ -2970,19 +3184,25 @@ fn write_declared_entry(
     }
     if empty_list {
         // A bare key is an empty list when the next line is a `- ` line that
-        // no open list takes (§8.5.2) — at the root no list is open. Deeper
-        // down an outer list could take it, so there the key stays a group.
+        // no open list takes (§8.5.2). A list takes a dash that stands deeper
+        // than its key, so one at the start of a line is taken by none,
+        // however deep the key is. Written for a key at the root only, `d` /
+        // `  b` came back with a group for its empty list.
+        //
+        // spec: readers up to 3.8.0 closed the open list at such a line and
+        // lost the items after it, so inside a list item the key stays a
+        // group: that is the smaller loss.
         push_indent(out, indent);
         out.push_str(name);
         out.push('\n');
-        if indent == 0 {
+        if !in_item {
             out.push_str("- _\n");
         }
         return;
     }
     match value {
         Value::Object(_) | Value::Array(_) => {
-            write_declared_body(out, key, name, &[], None, value, metadata, path, indent, depth)
+            write_declared_body(out, key, name, &[], None, value, metadata, path, in_item, indent, depth)
         }
         _ => write_named_entry(out, name, value, indent, depth),
     }
@@ -3021,6 +3241,7 @@ fn write_declared_body(
     value: &Value,
     metadata: &Map<crate::value::MetaMap>,
     path: &mut String,
+    in_item: bool,
     indent: usize,
     depth: usize,
 ) {
@@ -3028,7 +3249,7 @@ fn write_declared_body(
     match value {
         Value::Object(_) | Value::Array(_) => {
             push_indent(out, indent);
-            out.push_str(&header);
+            out.push_str(header);
             for arg in args {
                 out.push(' ');
                 out.push_str(arg);
@@ -3039,7 +3260,7 @@ fn write_declared_body(
             }
             crate::engine::push_key_segment(path, key);
             match value {
-                Value::Object(map) => write_declared_object(out, map, metadata, path, indent + 2, depth + 1),
+                Value::Object(map) => write_declared_object(out, map, metadata, path, in_item, indent + 2, depth + 1),
                 Value::Array(items) => {
                     let list_len = path.len();
                     for (idx, item) in items.iter().enumerate() {
@@ -3049,6 +3270,28 @@ fn write_declared_body(
                                 write_declared_item(out, fields, metadata, path, indent + 2, depth + 1);
                                 path.truncate(list_len);
                             }
+                            // An item that reads `token:secret x` and has no
+                            // declaration stood in quotes; without them the
+                            // reader hides it.
+                            Value::String(s) if crate::parser::secret_item(s).is_some() => {
+                                crate::engine::push_item_segment(path, idx);
+                                let quote = match metadata.get(path.as_str()) {
+                                    Some(_) => None,
+                                    None => Some(pick_quote(s).unwrap_or(WRAP)),
+                                };
+                                path.truncate(list_len);
+                                match quote.filter(|_| string_token(s) == StringToken::Bare) {
+                                    Some(quote) => {
+                                        push_indent(out, indent + 2);
+                                        out.push_str("- ");
+                                        out.push(quote);
+                                        out.push_str(s);
+                                        out.push(quote);
+                                        out.push('\n');
+                                    }
+                                    None => write_synx_item(out, item, indent + 2, depth + 1),
+                                }
+                            }
                             other => write_synx_item(out, other, indent + 2, depth + 1),
                         }
                     }
@@ -3057,7 +3300,7 @@ fn write_declared_body(
             }
             path.truncate(base);
         }
-        Value::String(s) if s.contains('\n') => write_synx_multiline(out, &header, s, indent),
+        Value::String(s) if s.contains('\n') => write_synx_multiline(out, header, s, indent),
         _ => {
             // spec: `(string)` takes the text as written, quotes included, so
             // it is written bare or — when a bare line cannot carry it — as
@@ -3072,12 +3315,12 @@ fn write_declared_body(
             match text {
                 Some(text) => {
                     push_indent(out, indent);
-                    out.push_str(&header);
+                    out.push_str(header);
                     out.push(' ');
                     out.push_str(&text);
                     out.push('\n');
                 }
-                None => write_synx_multiline(out, &header, value.as_str().unwrap_or_default(), indent),
+                None => write_synx_multiline(out, header, value.as_str().unwrap_or_default(), indent),
             }
         }
     }
@@ -3115,7 +3358,7 @@ fn write_declared_item(
     });
     // The declaration must not act on the value a second time (B-082).
     let head_line = head_line.filter(|line| {
-        head_meta.map_or(true, |m| {
+        head_meta.is_none_or(|m| {
             m.type_hint.as_deref() != Some("string") && declaration_reads_back(line, names.name(head_key), head_value)
         })
     });
@@ -3136,7 +3379,7 @@ fn write_declared_item(
         if i == 0 && skip_head {
             continue;
         }
-        write_declared_entry(out, key, names.name(key), meta, value, metadata, path, indent + 2, depth + 1);
+        write_declared_entry(out, key, names.name(key), meta, value, metadata, path, true, indent + 2, depth + 1);
     }
 }
 
@@ -3246,6 +3489,22 @@ impl<'a> KeyNames<'a> {
     }
 }
 
+/// The key that goes on the `- ` line of an item, by its place in `order`, and
+/// whether it is written again below.
+fn dash_head(map: &Map, order: &KeyOrder) -> (usize, bool) {
+    // The `- ` line has to carry a key whose value fits on it; SYNX
+    // attaches everything deeper to the *item*, not to that key.
+    let safe = (0..order.len())
+        .find(|n| order.at(*n).and_then(|at| map.get_index(at)).is_some_and(|(_, v)| dash_line_safe(v)));
+    // §14.1 — an item is an object only when a deeper line follows its
+    // `- ` line. A one-key item (`- item x` / `item y`) had none and
+    // came back as the string "item y"; an item whose every value is
+    // too big for the `- ` line lost the head value outright. Writing
+    // the head again in full below covers both: a repeated key is
+    // legal, the last one wins, and the line makes the item an object.
+    (safe.unwrap_or(0), safe.is_none() || order.len() == 1)
+}
+
 /// Write one `- item` list entry.
 fn write_synx_item(out: &mut String, item: &Value, indent: usize, depth: usize) {
     if depth > MAX_WRITE_DEPTH {
@@ -3258,17 +3517,7 @@ fn write_synx_item(out: &mut String, item: &Value, indent: usize, depth: usize) 
             // its key three times over.
             let order = KeyOrder::of(map);
             let field = |n: usize| order.at(n).and_then(|at| map.get_index(at));
-            // The `- ` line has to carry a key whose value fits on it; SYNX
-            // attaches everything deeper to the *item*, not to that key.
-            let head_safe = (0..order.len()).find(|n| field(*n).is_some_and(|(_, v)| dash_line_safe(v)));
-            let head = head_safe.unwrap_or(0);
-            // §14.1 — an item is an object only when a deeper line follows its
-            // `- ` line. A one-key item (`- item x` / `item y`) had none and
-            // came back as the string "item y"; an item whose every value is
-            // too big for the `- ` line lost the head value outright. Writing
-            // the head again in full below covers both: a repeated key is
-            // legal, the last one wins, and the line makes the item an object.
-            let repeat_head = head_safe.is_none() || order.len() == 1;
+            let (head, repeat_head) = dash_head(map, &order);
             // An empty object in a list has no key to hang on the `- ` line.
             // SYNX writes it as a bare dash, which is how it parsed in the
             // first place; indexing the keys here would panic instead.
@@ -3308,7 +3557,13 @@ fn write_synx_item(out: &mut String, item: &Value, indent: usize, depth: usize) 
                 // as it was, the rest of the text became lines of its own:
                 // keys in a `.synx`, forged records in a SYNXL block.
                 if let Value::String(s) = item {
-                    out.push_str(&s.replace(['\n', '\r'], " "));
+                    if string_token(s) == StringToken::Crowded {
+                        out.push(WRAP);
+                        out.push_str(s);
+                        out.push(WRAP);
+                    } else {
+                        out.push_str(&s.replace(['\n', '\r'], " "));
+                    }
                 }
             }
             out.push('\n');
@@ -3326,7 +3581,10 @@ fn dash_line_safe(value: &Value) -> bool {
         // is a comment there (`- b //` read back as `b` with nothing), though
         // on a key line of its own it is a value.
         Value::String(s) => {
-            !s.is_empty() && !s.starts_with('#') && !s.starts_with("//") && string_token(s) != StringToken::None
+            !s.is_empty()
+                && !s.starts_with('#')
+                && !s.starts_with("//")
+                && !matches!(string_token(s), StringToken::Crowded | StringToken::None)
         }
         _ => true,
     }
@@ -3382,7 +3640,7 @@ fn push_scalar(out: &mut String, value: &Value) -> bool {
                 out.push_str(s);
                 out.push(quote);
             }
-            StringToken::None => return false,
+            StringToken::Crowded | StringToken::None => return false,
         },
         Value::Object(_) | Value::Array(_) => return false,
     }
@@ -3394,11 +3652,28 @@ fn push_scalar(out: &mut String, value: &Value) -> bool {
 enum StringToken {
     /// As it is.
     Bare,
-    /// Wrapped in this quote, which it does not contain.
+    /// Wrapped in this quote.
     Quoted(char),
-    /// Not at all: it has a line break, ` #` or ` //` in it, or needs quotes
-    /// and holds both kinds.
+    /// It needs quotes and holds both kinds, and a `|+` body holds it too:
+    /// that is how it is written where a block may stand. Where none may, in
+    /// a list, [`WRAP`] goes around it.
+    Crowded,
+    /// Not at all: it has a line break, ` #` or ` //` in it.
     None,
+}
+
+/// The quote around a text that holds both kinds.
+///
+/// spec: SYNX takes the quotes off a value whose first and last characters
+/// are the same quote and looks at nothing between them, so any one-line text
+/// may stand in them. Such a text was written as it is in a list, where
+/// `'a"b'` came back as `a"b`, and in a `|+` body on a key, which drops
+/// whitespace at the edges and a `CR`.
+const WRAP: char = '"';
+
+/// Does a `|+` body give this one-line text back?
+fn body_keeps(s: &str) -> bool {
+    !s.contains('\r') && s.trim() == s
 }
 
 /// perf: one scan for what rules a token out — a line break, or a `#` or
@@ -3420,7 +3695,11 @@ fn string_token(s: &str) -> StringToken {
     if !synx_value_needs_quote(s) {
         return StringToken::Bare;
     }
-    pick_quote(s).map_or(StringToken::None, StringToken::Quoted)
+    match pick_quote(s) {
+        Some(quote) => StringToken::Quoted(quote),
+        None if body_keeps(s) => StringToken::Crowded,
+        None => StringToken::Quoted(WRAP),
+    }
 }
 
 /// Would this string be misread as a bare SYNX value?
@@ -4140,7 +4419,7 @@ mod tests {
         };
         assert_eq!(owned.version(), 1);
         let mut collected = Vec::new();
-        while let Some(item) = owned.next() {
+        for item in owned.by_ref() {
             collected.push(item.unwrap());
         }
 
@@ -4494,6 +4773,39 @@ mod tests {
     }
 
     #[test]
+    fn writer_refuses_a_lone_text_that_reads_back_as_something_else() {
+        // `'"'` alone on its line is a quoted `"`; `#'"` is a comment.
+        for text in ["'\"'", "#'\"", "!'\"", "//'\""] {
+            let mut rec = Map::default();
+            rec.insert("a".to_string(), Value::String(text.into()));
+            let err = write_lines(&[FieldDecl::new("a")], &[Value::Object(rec)]).unwrap_err();
+            assert_eq!(err.kind, SynxlErrorKind::Unwritable, "{text}");
+        }
+    }
+
+    #[test]
+    fn writer_keeps_both_quotes_and_the_edges_a_block_would_lose() {
+        // §14.1 — a `|+` body drops whitespace at its edges and a bare `CR`, so
+        // these stay on the line, where the reader took them from.
+        for body in [
+            "a ; b\n'x' \"y\"\u{a0} ; 2\n",
+            "a ; b\n1 ; \u{a0}'x' \"y\"\n",
+            "a ; b\n'x\r\"y\" ; 2\n",
+            "a ; b\n1 ; 'x' \"y\"\r ;\n",
+            "a ; b\n'x' \"y\" ; \u{a0}'x' \"y\"\n",
+            "a\n'x' \"y\"\u{a0}\n",
+            "a\nx\ry\n",
+        ] {
+            let d = doc(&format!("!synxl 1\n!fields {body}"));
+            let out = d.to_synxl().unwrap();
+            assert_eq!(doc(&out).to_json(), d.to_json(), "{out:?}");
+        }
+        // A quote that would find its pair in the next field still moves out.
+        let d = doc("!synxl 1\n!fields a ; b\n'x \"q\" ; \"1'\"\n");
+        assert_eq!(d.to_synxl().unwrap(), "!synxl 1\n!fields a[block]; b\n1'\n  a 'x \"q\"\n");
+    }
+
+    #[test]
     fn writer_output_is_a_valid_document_without_records() {
         let d = doc("!synxl 1\n!fields a ; b\n");
         assert_eq!(d.to_synxl().unwrap(), "!synxl 1\n!fields a; b\n");
@@ -4829,5 +5141,236 @@ mod hardening_tests {
         assert_eq!(streamed, borrowed);
         assert_eq!(streamed.len(), 3);
         assert_eq!(streamed[0].value.as_object().unwrap()["m"], Value::String("first\nlast".into()));
+    }
+
+    // SYNX takes a value's outer quotes off without looking between them, so
+    // a text with both kinds may stand in quotes too. In a list it was written
+    // as it is and lost its own; on a key the `|+` body lost its edges.
+    #[test]
+    fn a_text_with_both_quotes_is_written_so_that_it_reads_back() {
+        let texts = ["'a\"b'", "\"it's\"", "'\"", " it's \"so\"", "it's \"so\"\u{a0}", "'\"\r", "'\" # ' \"", "say \"it's\""];
+        for text in texts {
+            let v = || Value::String(text.into());
+            // The comment ` #` starts has no form on a list's line (B-021.6).
+            if !text.contains(" #") {
+                let list = obj(vec![("l", Value::Array(vec![v(), Value::Int(1)]))]);
+                assert_eq!(parse(&Synx::stringify(&list)).root, list, "{}", Synx::stringify(&list));
+            }
+            for tree in [
+                obj(vec![("k", v())]),
+                obj(vec![("l", Value::Array(vec![obj(vec![("k", v()), ("m", v())])]))]),
+                obj(vec![("l", Value::Array(vec![obj(vec![("k", v())])]))]),
+            ] {
+                if text == "'\" # ' \"" {
+                    continue;
+                }
+                let written = Synx::stringify(&tree);
+                assert_eq!(parse(&written).root, tree, "{}", written);
+            }
+            // In a block field of its own.
+            let fields = [FieldDecl::new("id"), FieldDecl::new_block("m")];
+            let rec = vec![obj(vec![("id", Value::Int(1)), ("m", v())])];
+            let written = write_lines(&fields, &rec).unwrap();
+            assert_eq!(parse_lines(&written).unwrap().records, rec, "{}", written);
+        }
+        // What a `|+` body holds is written in one, as before.
+        assert_eq!(Synx::stringify(&obj(vec![("k", Value::String("'a\"b'".into()))])), "k |+\n  'a\"b'\n");
+    }
+
+    // Only an `LF` ends a line: an item with a bare `CR` in it is one line.
+    #[test]
+    fn a_carriage_return_in_a_list_item_is_written() {
+        let src = "!synxl 1\n!fields a; m[block]\n1\n  m\n    - x\ry\n    - \"z\r\"\n";
+        let doc = parse_lines(src).unwrap();
+        let items = doc.records[0].as_object().unwrap()["m"].as_array().unwrap().clone();
+        assert_eq!(items, [Value::String("x\ry".into()), Value::String("z\r".into())]);
+        let written = write_document(&doc).unwrap();
+        assert_eq!(parse_lines(&written).unwrap().records, doc.records);
+        // A masked value is written as its mask, whatever it holds.
+        let secret = vec![obj(vec![("a", Value::Int(1)), ("m", Value::Array(vec![Value::Secret("x\ny".into())]))])];
+        assert!(write_lines(doc.field_lists[0].fields(), &secret).unwrap().contains("- [SECRET]\n"));
+    }
+
+    // A value alone on its line because every column asked for a block was
+    // compared as text; the column's type then turned it into null.
+    #[test]
+    fn the_last_inline_column_is_not_one_that_casts_its_text_away() {
+        let field = |hint: &str| {
+            let doc = parse_lines(&format!("!synxl 1\n!fields a({})\n", hint)).unwrap();
+            doc.field_lists[0].fields().to_vec()
+        };
+        let rec = vec![obj(vec![("a", Value::String("'\"".into()))])];
+        for hint in ["int", "float", "bool"] {
+            assert_eq!(write_lines(&field(hint), &rec).unwrap_err().kind, SynxlErrorKind::Unwritable, "{}", hint);
+        }
+        // The same after a record that has no value there.
+        let rows = vec![obj(vec![("a", Value::Null)]), obj(vec![("a", Value::String("'#\"".into()))])];
+        assert_eq!(write_lines(&field("bool"), &rows).unwrap_err().kind, SynxlErrorKind::Unwritable);
+        for hint in ["string", "text"] {
+            let written = write_lines(&field(hint), &rec).unwrap();
+            assert_eq!(parse_lines(&written).unwrap().records, rec, "{}", written);
+        }
+    }
+
+    // A number or a bool of another type than the column's was written there
+    // and came back as null.
+    #[test]
+    fn a_value_the_column_type_does_not_take_is_not_lost() {
+        let fields = parse_lines("!synxl 1\n!fields i(int); f(float); b(bool); s(string); x\n").unwrap();
+        let fields = fields.field_lists[0].fields().to_vec();
+        let row = |i: Value, f: Value, b: Value| {
+            obj(vec![("i", i), ("f", f), ("b", b), ("s", Value::String("t".into())), ("x", Value::Int(1))])
+        };
+        let back = |rows: &[Value]| parse_lines(&write_lines(&fields, rows).unwrap()).unwrap();
+        // A whole float is an integer in an integer column, which stays one.
+        let doc = back(&[row(Value::Float(7.0), Value::Int(7), Value::Bool(true))]);
+        assert!(doc.diagnostics.is_empty());
+        assert!(!doc.field_lists[0].fields()[0].block);
+        assert_eq!(doc.records[0], row(Value::Int(7), Value::Float(7.0), Value::Bool(true)));
+        for (i, f, b) in [
+            (Value::Float(1.5), Value::Float(0.5), Value::Bool(false)),
+            (Value::Float(1e19), Value::Bool(true), Value::Int(1)),
+            (Value::Bool(true), Value::Null, Value::Float(0.5)),
+        ] {
+            let rows = [row(i, f, b), row(Value::Int(1), Value::Float(2.5), Value::Bool(true))];
+            let doc = back(&rows);
+            assert!(doc.diagnostics.is_empty(), "{:?}", doc.diagnostics);
+            assert_eq!(doc.records, rows);
+        }
+        // Not a number is null in every column.
+        assert_eq!(back(&[row(Value::Float(f64::NAN), Value::Null, Value::Null)]).records[0].as_object().unwrap()["i"], Value::Null);
+        // With no other column there is nowhere to put it.
+        let alone = write_lines(&fields[..1], &[obj(vec![("i", Value::Float(1.5))])]).unwrap_err();
+        assert_eq!(alone.kind, SynxlErrorKind::Unwritable);
+    }
+
+    // Floats are written with `ryu`: as short as `{}` writes them, and read
+    // back as the same number. Of two shortest texts equally near `{}` takes
+    // the upper and `ryu` the even one, as JSON and JavaScript do.
+    #[test]
+    fn floats_are_written_in_their_shortest_form() {
+        let mut bits = 0x9e37_79b9_7f4a_7c15u64;
+        let check = |f: f64| {
+            if !f.is_finite() {
+                return;
+            }
+            let mut written = String::new();
+            write_float(&mut written, f);
+            let mut shown = format!("{}", f);
+            if !shown.contains('.') {
+                shown.push_str(".0");
+            }
+            assert_eq!(written.len(), shown.len(), "{} {}", written, shown);
+            assert_eq!(written.parse::<f64>().map(f64::to_bits), Ok(f.to_bits()), "{}", written);
+        };
+        for f in [0.0, -0.0, 1e15, 1e16, 1.5e16, 1e17, 1e-4, 1e-5, 1.25e-5, 1e-6, 1e300, 5e-324, f64::MAX, f64::MIN_POSITIVE, 0.1 + 0.2] {
+            check(f);
+            check(-f);
+        }
+        for _ in 0..100_000 {
+            bits ^= bits << 13;
+            bits ^= bits >> 7;
+            bits ^= bits << 17;
+            check(f64::from_bits(bits));
+            check((bits >> 40) as f64 / 1000.0);
+            check((bits >> 20) as f64 / 7.0);
+        }
+        let mut written = String::new();
+        write_float(&mut written, 6632827120354249.0 / 4.0);
+        assert_eq!(written, "1658206780088562.2");
+    }
+
+    // The rows are written in one go when no value asks for a block; one that
+    // does, wherever it stands, gives the document its columns first.
+    #[test]
+    fn a_late_value_that_needs_a_block_changes_the_whole_column() {
+        let fields = [FieldDecl::new("a"), FieldDecl::new("b"), FieldDecl::new_block("c")];
+        let row = |b: Value, c: Value| obj(vec![("c", c), ("b", b), ("a", Value::Int(1))]);
+        let mut rows = vec![row(Value::Int(2), Value::Null); 5];
+        let plain = write_lines(&fields, &rows).unwrap();
+        assert_eq!(plain, format!("!synxl 1\n!fields a; b; c[block]\n{}", "1; 2\n".repeat(5)));
+        rows.push(row(Value::String("two\nlines".into()), Value::Int(3)));
+        let blocks = write_lines(&fields, &rows).unwrap();
+        assert!(blocks.starts_with("!synxl 1\n!fields a; b[block]; c[block]\n1\n  b 2\n"), "{}", blocks);
+        assert!(blocks.ends_with("1\n  b |+\n    two\n    lines\n  c 3\n"), "{}", blocks);
+        // An error on the way does not leave rows behind, and is the one the
+        // columns give when they are looked at first.
+        rows[0] = row(Value::Int(2), Value::Array(vec![Value::Array(vec![])]));
+        assert_eq!(write_lines(&fields, &rows).unwrap_err().kind, SynxlErrorKind::Unwritable);
+    }
+
+    // Looking for the one column that may stay on its line went through every
+    // column again for each of them.
+    #[test]
+    fn a_wide_group_without_a_rendering_is_refused_at_once() {
+        const FIELDS: usize = 4000;
+        let fields: Vec<FieldDecl> = (0..FIELDS).map(|i| FieldDecl::new(format!("f{}", i))).collect();
+        let row = |v: Value| obj(fields.iter().map(|f| (f.name.as_str(), v.clone())).collect());
+        // Every text is read back when it is alone on its line, but for the last.
+        let mut rows = vec![row(Value::String("'\"x".into())); 40];
+        rows.push(row(Value::Array(vec![])));
+        let started = std::time::Instant::now();
+        assert_eq!(write_lines(&fields, &rows).unwrap_err().kind, SynxlErrorKind::Unwritable);
+        let spent = started.elapsed();
+        assert!(spent.as_secs() < 4, "{:?}", spent);
+    }
+
+    #[test]
+    fn an_empty_group_before_the_next_item_is_refused() {
+        let empty = || obj(vec![]);
+        let one = || Value::Int(1);
+        let write = |list: &[Value]| {
+            let rec = vec![obj(vec![("id", one()), ("m", Value::Array(list.to_vec()))])];
+            write_lines(&[FieldDecl::new("id"), FieldDecl::new_block("m")], &rec).map(|text| (text, rec))
+        };
+        let refused = [
+            vec![obj(vec![("b", empty())]), one()],
+            vec![obj(vec![("a", one()), ("b", empty())]), obj(vec![("a", one())])],
+            // The head goes to the dash line, so the group is last.
+            vec![obj(vec![("a", obj(vec![("x", empty())])), ("b", one())]), one()],
+            vec![obj(vec![("a", one()), ("c", obj(vec![("d", empty())]))]), one()],
+            vec![obj(vec![("a", one()), ("l", Value::Array(vec![one(), obj(vec![("z", empty())])]))]), one()],
+            vec![obj(vec![]), one()],
+            vec![one(), obj(vec![])],
+        ];
+        for list in refused {
+            let err = write(&list).unwrap_err();
+            assert_eq!(err.kind, SynxlErrorKind::Unwritable, "{:?}", list);
+            // Refused because it is so: the same text does not read back.
+            let tree = obj(vec![("m", Value::Array(list))]);
+            assert_ne!(parse(&Synx::stringify(&tree)).root, tree);
+        }
+        let written = [
+            vec![one(), obj(vec![("b", empty())])],
+            vec![obj(vec![("b", empty()), ("c", obj(vec![("x", one())]))]), one()],
+            vec![obj(vec![("a", empty()), ("b", one())]), one()],
+            vec![obj(vec![("a", one()), ("l", Value::Array(vec![]))]), one()],
+            vec![obj(vec![("a", obj(vec![("x", empty()), ("y", one())])), ("b", one())]), one()],
+        ];
+        for list in written {
+            let (text, rec) = write(&list).unwrap();
+            assert_eq!(parse_lines(&text).unwrap().records, rec, "{}", text);
+        }
+    }
+
+    #[test]
+    fn decompile_keeps_an_empty_list_below_the_root() {
+        for doc in [
+            "!active\nd\n  b\n- _\n  c 1\nz 2\n",
+            "d\n  l:join\n!active",
+            "!active\na\n  b\n    c\n- _\n    d:env HOME\n",
+            "!active\nl\n  - a 1\nd.x\n  k.#0\n- _\n  c 1\n",
+        ] {
+            let was = parse(doc);
+            let text = Synx::decompile(&Synx::compile(doc, false)).unwrap();
+            let back = parse(&text);
+            assert_eq!((back.root, back.metadata), (was.root, was.metadata), "{}", text);
+        }
+        // Inside a list item nothing is added: a reader of 3.8.0 would lose
+        // the items after it.
+        let doc = "!active\nl\n  - a 1\n    b\n- _\n    c 2\n  - 5\n  - in\n    in\n      e\n- _\n      f 3\nz 2\n";
+        let text = Synx::decompile(&Synx::compile(doc, false)).unwrap();
+        assert!(!text.contains("- _"), "{}", text);
+        assert_eq!(parse(&text).root["l"].as_array().unwrap().len(), 3, "{}", text);
     }
 }

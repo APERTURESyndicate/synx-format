@@ -43,6 +43,9 @@ const MARKERS: MarkerInfo[] = [
   { label: 'prompt', detail: 'Format subtree for LLM prompt', docs: 'Converts a subtree into a SYNX-formatted string wrapped in a labeled code fence, ready for LLM prompt embedding.\n\n```synx\n!active\nmemory:prompt:Core\n  identity ASAI\n  creator APERTURESyndicate\n```\n\nResult: a string `Core (SYNX):\\n```synx\\n...\\n````', snippet: 'prompt:${1:Label}' },
   { label: 'vision', detail: 'Image generation intent', docs: 'Metadata marker — value passes through unchanged. Applications detect `:vision` via metadata to dispatch image generation.\n\n```synx\n!active\ncover:vision A sunset over mountains\n```\n\nThe engine does NOT generate images — it annotates the field for application-layer processing.', snippet: 'vision' },
   { label: 'audio', detail: 'Audio generation intent', docs: 'Metadata marker — value passes through unchanged. Applications detect `:audio` via metadata to dispatch audio/TTS generation.\n\n```synx\n!active\nnarration:audio Read this summary aloud\n```\n\nThe engine does NOT generate audio — it annotates the field for application-layer processing.', snippet: 'audio' },
+  { label: 'replace', detail: 'Replace text', docs: 'Replaces every occurrence of one substring with another. Without `TO` the substring is removed. Neither may contain `:`.\n\n```synx\n!active\nslug:replace:_:- hello_world\n```', snippet: 'replace:${1:from}:${2:to}' },
+  { label: 'sort', detail: 'Sort a list', docs: 'Sorts a list: numbers first by value, then the rest by text. `:sort:desc` reverses.\n\n```synx\n!active\nlevels:sort\n  - 3\n  - 1\n  - 2\n```', snippet: 'sort' },
+  { label: 'sum', detail: 'Sum a list', docs: 'Adds up the numeric items of a list; other items are ignored.\n\n```synx\n!active\ntotal:sum\n  - 10\n  - 20\n```', snippet: 'sum' },
 ];
 
 const CONSTRAINT_ITEMS: vscode.CompletionItem[] = [
@@ -220,12 +223,16 @@ export function createHoverProvider(): vscode.Disposable {
         }
       }
 
+      const parsed = parseSynx(doc.getText());
+      const hidden = parsed.secretLines.has(position.line);
+
       // Hover on constraint [name:value]
       const bracketRange = doc.getWordRangeAtPosition(position, /\[[^\]]+\]/);
-      if (bracketRange) {
+      if (bracketRange && !hidden) {
         const text = doc.getText(bracketRange);
         const md = new vscode.MarkdownString();
-        md.appendMarkdown(`**Constraints:** \`${text}\`\n\n`);
+        md.appendMarkdown('**Constraints:**');
+        md.appendCodeblock(text, 'synx');
         md.appendMarkdown('Constraints validate the value in `!active` mode.\n');
         md.appendMarkdown('Available: `min`, `max`, `type`, `required`, `pattern`, `enum`, `readonly`');
         return new vscode.Hover(md, bracketRange);
@@ -242,21 +249,29 @@ export function createHoverProvider(): vscode.Disposable {
       }
 
       // Hover on key → show value type
-      const parsed = parseSynx(doc.getText());
       for (const [keyPath, node] of parsed.keyMap) {
         if (node.line === position.line) {
           const keyStart = line.indexOf(node.key);
           const keyEnd = keyStart + node.key.length;
           if (position.character >= keyStart && position.character <= keyEnd) {
             const md = new vscode.MarkdownString();
-            md.appendMarkdown(`**${keyPath}**\n\n`);
+            md.appendCodeblock(keyPath, 'synx');
             const val = node.value;
             const type = val === null ? 'null' : Array.isArray(val) ? 'array' : typeof val;
+            if (node.secret) {
+              md.appendMarkdown('Value: `[SECRET]`');
+              return new vscode.Hover(md, new vscode.Range(position.line, keyStart, position.line, keyEnd));
+            }
             md.appendMarkdown(`Type: \`${type}\``);
             if (node.typeHint) md.appendMarkdown(` (cast: \`${node.typeHint}\`)`);
-            if (node.markers.length) md.appendMarkdown(`\n\nMarkers: ${node.markers.map(m => '`:' + m + '`').join(', ')}`);
-            if (node.constraints) md.appendMarkdown(`\n\nConstraints: \`[${node.constraints}]\``);
-            md.appendMarkdown(`\n\nValue: \`${JSON.stringify(val)}\``);
+            // The document's own text goes into code blocks: inline, a backtick in it
+            // would end the span and the rest would render as markdown, images included.
+            const written = [
+              node.markers.length ? `:${node.markers.join(':')}` : '',
+              node.constraints ? `[${node.constraints}]` : '',
+              JSON.stringify(val),
+            ].filter(Boolean).join('\n');
+            md.appendCodeblock(written.slice(0, 2000), 'synx');
             return new vscode.Hover(md, new vscode.Range(position.line, keyStart, position.line, keyEnd));
           }
         }

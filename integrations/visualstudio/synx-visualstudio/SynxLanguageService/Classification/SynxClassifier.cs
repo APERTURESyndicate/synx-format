@@ -123,17 +123,17 @@ namespace SynxLanguageService.Classification
         private readonly ITextBuffer _buffer;
         private readonly IClassificationTypeRegistryService _registry;
 
-        private static readonly Regex ModeRe = new(@"^!(active|static|lock|tool|schema|llm|include\b.*)$");
+        private static readonly Regex ModeRe = new(@"^(?:!(?:(?:active|lock|tool|schema|llm)$|(?:include|use) )|#!mode:)");
         private static readonly Regex CommentHashRe = new(@"^(\s*)#(.*)$");
         private static readonly Regex CommentSlashRe = new(@"^(\s*)//(.*)$");
         private static readonly Regex ListRe = new(@"^(\s*)(-)(\s+.*)$");
-        private static readonly Regex KeyMarkerRe = new(@"^(\s*)([^\s\[:#/!\-(][^\s\[:(]*)(\(\w+\))?(\[[^\]]*\])?((?::[a-zA-Z_]\w*)+)\s+(.*)$");
-        private static readonly Regex KeyTypeRe = new(@"^(\s*)([^\s\[:#/!\-(][^\s\[:(]*)(\(\w+\))(\[[^\]]*\])?\s+(.*)$");
-        private static readonly Regex KeySimpleRe = new(@"^(\s*)([^\s\[:#/!\-(][^\s\[:(]*)(\[[^\]]*\])?\s+(.*)$");
+        private static readonly Regex KeyMarkerRe = new(@"^(\s*)([^\s\[:#/!\-(][^\s\[:(]*)(\([\w:]+\))?(\[(?:[^\[\]]|\[[^\]]*\])*\])?((?::[^\s:]*)+)(?:\s+(.*))?$");
+        private static readonly Regex KeyTypeRe = new(@"^(\s*)([^\s\[:#/!\-(][^\s\[:(]*)(\([\w:]+\))(\[(?:[^\[\]]|\[[^\]]*\])*\])?\s+(.*)$");
+        private static readonly Regex KeySimpleRe = new(@"^(\s*)([^\s\[:#/!\-(][^\s\[:(]*)(\[(?:[^\[\]]|\[[^\]]*\])*\])?\s+(.*)$");
         private static readonly Regex ParentKeyRe = new(@"^(\s*)([^\s\[:#/!\-(][^\s\[:(]*)\s*$");
         private static readonly Regex HexColorRe = new(@"#[0-9a-fA-F]{3,8}\b");
-        private static readonly Regex PlaceholderRe = new(@"\{[^}]+\}");
-        private static readonly Regex InlineCommentRe = new(@"\s+(//|#)(.*)");
+        private static readonly Regex PlaceholderRe = new(@"\{[^{}]+\}");
+        private static readonly Regex InlineCommentRe = new(@"(?<!\s)\s+(//|#)(.*)");
 
         internal SynxClassifier(ITextBuffer buffer, IClassificationTypeRegistryService registry)
         {
@@ -142,6 +142,21 @@ namespace SynxLanguageService.Classification
         }
 
         public event EventHandler<ClassificationChangedEventArgs> ClassificationChanged;
+
+        private ITextSnapshot _kindSnapshot;
+        private Parser.LineKind[] _kinds;
+
+        // Block and ### state depends on the lines above: found once per snapshot.
+        private Parser.LineKind KindOf(ITextSnapshot snapshot, int line)
+        {
+            if (_kindSnapshot != snapshot)
+            {
+                _kindSnapshot = snapshot;
+                _kinds = Parser.SynxParser.LineKinds(
+                    snapshot.GetText().Split(new[] { "\r\n", "\n" }, StringSplitOptions.None));
+            }
+            return line < _kinds.Length ? _kinds[line] : Parser.LineKind.Code;
+        }
 
         public IList<ClassificationSpan> GetClassificationSpans(SnapshotSpan span)
         {
@@ -158,6 +173,14 @@ namespace SynxLanguageService.Classification
                 var trimmed = text.TrimStart();
 
                 if (string.IsNullOrWhiteSpace(trimmed)) continue;
+
+                var kind = KindOf(snapshot, i);
+                if (kind != Parser.LineKind.Code)
+                {
+                    result.Add(MakeSpan(snapshot, line.Start.Position, line.Length,
+                        kind == Parser.LineKind.Comment ? "synx.comment" : "synx.value.string"));
+                    continue;
+                }
 
                 // Mode declaration
                 if (ModeRe.IsMatch(trimmed))

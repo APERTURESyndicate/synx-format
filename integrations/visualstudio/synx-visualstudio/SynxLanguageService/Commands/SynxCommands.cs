@@ -44,7 +44,6 @@ namespace SynxLanguageService.Commands
             var doc = SynxParser.Parse(synxText);
             var obj = SynxParser.ResolveToObject(doc);
             var sb = new StringBuilder();
-            sb.AppendLine("!static");
             SerializeObjectToSynx(obj, sb, 0);
             return sb.ToString();
         }

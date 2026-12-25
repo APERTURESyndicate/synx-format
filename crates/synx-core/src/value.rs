@@ -188,12 +188,56 @@ pub struct Meta {
     pub constraints: Option<Constraints>,
 }
 
+impl Meta {
+    /// Whether the key asks for its value to be hidden.
+    pub fn is_secret(&self) -> bool {
+        self.markers.iter().any(|m| names_secret(m))
+    }
+
+    /// Every text of the declaration, as it goes on the key's line.
+    pub(crate) fn texts(&self) -> impl Iterator<Item = &str> {
+        let limits = self.constraints.as_ref();
+        let listed = limits.and_then(|c| c.enum_values.as_deref()).unwrap_or_default();
+        let single = [
+            self.type_hint.as_deref(),
+            limits.and_then(|c| c.type_name.as_deref()),
+            limits.and_then(|c| c.pattern.as_deref()),
+        ];
+        self.markers.iter().chain(&self.args).chain(listed).map(String::as_str).chain(single.into_iter().flatten())
+    }
+
+    /// `:secret` and nothing else, a misplaced `[…]` aside: the chain gives
+    /// the key no value of its own.
+    pub(crate) fn is_only_secret(&self) -> bool {
+        match self.markers.as_slice() {
+            [only] => names_secret(only),
+            // The segments after `secret[enum` are pieces of the brackets.
+            [first, ..] => first != "secret" && names_secret(first),
+            [] => false,
+        }
+    }
+}
+
+/// Whether a marker of a chain is `:secret`.
+///
+/// safety: a chain runs to the first space, so in `key:secret[required] v`,
+/// with the constraints after the markers and not before them, it is
+/// `secret[required]` — a marker nothing knows, which is let pass like any
+/// unknown one, and the value was printed. The constraints stay unread there,
+/// as they are after every marker; the word is taken for what it says.
+pub(crate) fn names_secret(marker: &str) -> bool {
+    match marker.strip_prefix("secret") {
+        Some(rest) => rest.is_empty() || rest.starts_with(['[', '(']),
+        None => false,
+    }
+}
+
 // safety: hand-written like `Value`'s. `key:secret:default:hunter2` keeps the
 // secret's value as the argument of `:default`, in `markers`; a derived
 // `Debug` put it into every `{:?}` of a parse result.
 impl std::fmt::Debug for Meta {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let secret = self.markers.iter().any(|m| m == "secret");
+        let secret = self.is_secret();
         let default_at = self.markers.iter().position(|m| m == "default").filter(|_| secret);
         let shown: Vec<&str> = match default_at {
             Some(at) if at + 1 < self.markers.len() => {
@@ -226,7 +270,7 @@ pub struct Constraints {
 pub type MetaMap = Map<Meta>;
 
 /// Include directive: !include path [alias]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncludeDirective {
     pub path: String,
     pub alias: String,
@@ -280,7 +324,13 @@ pub struct Options {
     pub max_include_depth: Option<usize>,
     /// Internal counter — do not set manually.
     pub _include_depth: usize,
-    /// Path to installed packages directory (default: "./synx_packages").
+    /// Path to installed packages directory, `base_path` being where a
+    /// relative one starts (default: "./synx_packages").
+    ///
+    /// By default every file `!use` reads must really lie inside `base_path`:
+    /// a package reached through a link that leads out of it is refused.
+    /// Setting this — to the default directory too — says the directory is
+    /// the host's own choice, and links in it are followed anywhere.
     pub packages_path: Option<String>,
     /// Loaded WASM marker runtime (populated by engine from `type markers` packages).
     #[cfg(feature = "wasm")]

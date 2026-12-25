@@ -1,4 +1,4 @@
-/// SYNX — native Dart parser. Parity with crates/synx-core 3.8.1.
+/// SYNX — native Dart parser. Parity with crates/synx-core 3.8.2.
 library synx;
 
 import 'src/binary.dart' as binmod;
@@ -103,6 +103,16 @@ String? decompileToText(List<int> bytes) {
   if (pr.locked) sb.write('!lock\n');
   for (final inc in pr.includes) {
     sb.write('!include ${inc.path} ${inc.alias}\n');
+  }
+  // safety: a path and an alias are strings of the file's author. A line break
+  // in one started a line of its own — `!active`, a key with a marker — in the
+  // text of a file flagged static.
+  if (pr.includes.isNotEmpty) {
+    final read = parsermod.parse(sb.toString()).includes;
+    if (read.length != pr.includes.length) return null;
+    for (var i = 0; i < read.length; i++) {
+      if (read[i].path != pr.includes[i].path || read[i].alias != pr.includes[i].alias) return null;
+    }
   }
   if (sb.length > 0) sb.write('\n');
   sb.write(stringmod.stringify(pr.root));

@@ -78,8 +78,8 @@ describe(':secret hides the value from every other key', () => {
     withDir({}, dir => {
       const r = active('n:secret null\nw:secret:watch missing.txt\ni:secret:include missing.synx\nc:secret:calc 1 / 0\n', { basePath: dir });
       expect(r.n).toBeNull();
-      expect(r.w).toBe('WATCH_ERR: file not found: missing.txt');
-      expect(r.i).toBe('INCLUDE_ERR: file not found: missing.synx');
+      expect(r.w).toBe('WATCH_ERR: file not found: [SECRET]');
+      expect(r.i).toBe('INCLUDE_ERR: file not found: [SECRET]');
       expect(r.c).toBe('CALC_ERR: SYNX :calc — division by zero');
     });
   });

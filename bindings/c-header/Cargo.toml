@@ -1,10 +1,11 @@
 [package]
 name = "synx-c"
-version = "3.8.1"
+version = "3.8.2"
 edition = "2021"
 authors = ["APERTURESyndicate <support@aperturesyndicate.com>"]
 description = "SYNX C FFI — shared library for embedding SYNX in any language"
 license = "MIT"
+repository = "https://github.com/APERTURESyndicate/synx-format"
 
 [lib]
 crate-type = ["cdylib", "staticlib"]

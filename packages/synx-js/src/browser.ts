@@ -61,6 +61,24 @@ class Synx {
     return root as T;
   }
 
+  /**
+   * Parse text that must never become active — a model's tool arguments, a
+   * request body. Nothing is resolved, whatever the text asks for: no variable
+   * of the environment is read and no file is touched. In an `!active`
+   * document the values are what stands after the markers (`q:env HOME` is the
+   * string `"HOME"`), as `Synx::parse` of synx-core returns them.
+   *
+   * @example
+   * ```ts
+   * Synx.parseStatic('!active\nkey:env API_KEY'); // { key: 'API_KEY' }
+   * ```
+   */
+  static parseStatic<T extends SynxObject = SynxObject>(text: string): T {
+    const { root, locked } = parseData(inputText(text, 'Synx.parseStatic'));
+    if (locked) markLocked(root);
+    return root as T;
+  }
+
   static stringify(obj: SynxObject, active = false): string {
     // spec: the round-trip writer of the Node build. The writer that lived
     // here quoted nothing (`"007"` came back as 7), wrote `|` for text that

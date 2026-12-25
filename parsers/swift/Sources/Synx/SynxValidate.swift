@@ -73,7 +73,9 @@ enum Constraints {
 
     /// The error a value earns against its constraints, or nil (Rust
     /// `constraint_violation`: required, null, type, enum, min/max, pattern).
-    static func violation(_ key: String, _ val: MValue, _ c: SynxConstraints) -> String? {
+    /// `inSecret`: the value lies in a group under `:secret`, so a number is not
+    /// quoted although it is not masked yet.
+    static func violation(_ key: String, _ val: MValue, _ c: SynxConstraints, inSecret: Bool = false) -> String? {
         let joined = { c.enumValues!.joined(separator: "|") }
         if c.required {
             var empty = val.isNull
@@ -132,11 +134,16 @@ enum Constraints {
         default: break
         }
         if let n = measured {
+            var shown = RustNumber.display(n)
+            switch val {
+            case .int, .float: if inSecret { shown = "[SECRET]" }
+            default: break
+            }
             if let lo = c.min, n < lo {
-                return "CONSTRAINT_ERR: '\(key)' value \(RustNumber.display(n)) is below min \(RustNumber.display(lo))"
+                return "CONSTRAINT_ERR: '\(key)' value \(shown) is below min \(RustNumber.display(lo))"
             }
             if let hi = c.max, n > hi {
-                return "CONSTRAINT_ERR: '\(key)' value \(RustNumber.display(n)) exceeds max \(RustNumber.display(hi))"
+                return "CONSTRAINT_ERR: '\(key)' value \(shown) exceeds max \(RustNumber.display(hi))"
             }
         }
         if let pat = c.pattern, pat.utf8.count <= SynxValidate.maxPatternBytes, let s = textOf,

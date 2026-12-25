@@ -12,4 +12,4 @@ dotnet run -c Release --project tools/Synx.FuzzReplay -- file1 file2
 dotnet run -c Release --project tools/Synx.FuzzReplay -- --bench ../../../../../tests/conformance/cases/*.synx
 ```
 
-Run from repo root or `parsers/dotnet` (adjust paths). See [`crates/synx-core/fuzz/`](../../../../../crates/synx-core/fuzz/README.md).
+Run from repo root or `parsers/dotnet` (adjust paths). See [`crates/synx-core/fuzz/`](../../../../crates/synx-core/fuzz/README.md).

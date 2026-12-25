@@ -9,7 +9,7 @@ Bridge for AI stacks: turns dicts / object context into **SYNX text** (and optio
 - In many cases SYNX is shorter than JSON (fewer `{}`, `""`, `,` per field).
 - Fewer **prompt characters** → often fewer **input tokens** → lower API cost (measure with `estimate_vs_json` on your payloads).
 - The model still gets an explicit structure; add one line of instruction: data below is SYNX (key then value; indentation is nesting).
-- **Long context:** optional **anchor comments** (`anchor_index`, `section_anchors`) help scanning and mitigate “lost in the middle” on huge prompts — see [`docs/guides/long-context-synx.md`](../../docs/guides/long-context-synx.md).
+- **Long context:** optional **anchor comments** (`anchor_index`, `section_anchors`) help scanning and mitigate “lost in the middle” on huge prompts.
 
 This is **not** a drop-in replacement for strict JSON Schema agent protocols; it is **context packing** inside a text prompt.
 

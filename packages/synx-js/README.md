@@ -1,6 +1,6 @@
 > Main SYNX site: https://synx.aperturesyndicate.com/
 
-# SYNX for JS/TS — @aperturesyndicate/synx-format
+# SYNX for JS/TS â€” @aperturesyndicate/synx-format
 
 The official JavaScript & TypeScript parser for the SYNX format.
 
@@ -29,10 +29,11 @@ console.log(data2.name); // "Wario"
 ```typescript
 import Synx from '@aperturesyndicate/synx-format';
 
-interface Config {
+// A type alias, not an interface: the type argument needs an index signature
+type Config = {
   server: { port: number; host: string };
   app_name: string;
-}
+};
 
 const data = Synx.loadSync<Config>('config.synx');
 console.log(data.server.port); // typed as number
@@ -43,6 +44,7 @@ console.log(data.server.port); // typed as number
 | Method | Description |
 |---|---|
 | `Synx.parse<T>(text, options?)` | Parse a .synx string ? object |
+| `Synx.parseStatic<T>(text)` | Parse text that must never become active: nothing is resolved, no environment or file access |
 | `Synx.loadSync<T>(path, options?)` | Load & parse file (sync) |
 | `Synx.load<T>(path, options?)` | Load & parse file (async, returns Promise) |
 | `Synx.stringify(obj, active?)` | Serialize object ? .synx string |
@@ -129,18 +131,17 @@ volume[min:0, max:100, type:int] 75
 
 ## Other Languages
 
-- **Python** — [synx-format](https://pypi.org/project/synx-format/) on PyPI
-- **Rust** — [synx](https://crates.io/crates/synx) on crates.io
+- **Python** â€” [synx-format](https://pypi.org/project/synx-format/) on PyPI
+- **Rust** â€” [synx-core](https://crates.io/crates/synx-core) on crates.io
   ```bash
-  cargo add synx
+  cargo add synx-core
   ```
   ```rust
-  use synx::Synx;
-  
-  let data = Synx::load("config.synx")?;
-  println!("{}", &data["server"]["port"]);
+  use synx_core::Synx;
+
+  let data = Synx::parse("server\n  port 8080");
   ```
 
 ## License
 
-MIT — © APERTURESyndicate
+MIT â€” Â© APERTURESyndicate

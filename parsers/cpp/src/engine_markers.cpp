@@ -71,6 +71,55 @@ std::string delimiter_from_keyword(const std::string& keyword) {
     return keyword;
 }
 
+// What `:split` in this chain cuts at.
+std::string split_separator(const std::vector<std::string>& markers) {
+    const std::string* kw = marker_after(markers, "split");
+    return kw ? delimiter_from_keyword(*kw) : std::string(",");
+}
+
+// Calls `each` with every item `:split` makes of a text.
+template <typename Each>
+void split_parts(std::string_view s, std::string_view sep, Each each) {
+    auto add = [&](std::string_view part) {
+        std::string_view t = trim_view(part);
+        if (!t.empty()) each(t);
+    };
+    if (sep.empty()) {
+        // Rust `str::split("")` yields every character.
+        for (size_t i = 0; i < s.size();) {
+            size_t len = utf8_len(static_cast<unsigned char>(s[i]));
+            add(s.substr(i, len));
+            i += len;
+        }
+        return;
+    }
+    size_t start = 0;
+    while (true) {
+        size_t hit = s.find(sep, start);
+        add(s.substr(start, (hit == std::string_view::npos ? s.size() : hit) - start));
+        if (hit == std::string_view::npos) break;
+        start = hit + sep.size();
+    }
+}
+
+size_t count_parts(std::string_view s, std::string_view sep) {
+    size_t n = 0;
+    split_parts(s, sep, [&](std::string_view) { ++n; });
+    return n;
+}
+
+size_t most_parts(const Value& value, std::string_view sep) {
+    size_t most = 0;
+    if (const std::string* s = value.as_string()) {
+        most = count_parts(*s, sep);
+    } else if (const Array* arr = value.as_array()) {
+        for (const Value& item : *arr) most = std::max(most, most_parts(item, sep));
+    } else if (const Object* obj = value.as_object()) {
+        for (const auto& p : *obj) most = std::max(most, most_parts(p.value, sep));
+    }
+    return most;
+}
+
 std::string replace_all(std::string_view s, std::string_view from, std::string_view to) {
     std::string out;
     size_t pos = 0;
@@ -444,6 +493,17 @@ void write_lock_value(const fs::path& lock_path, const std::string& key, const s
     f << out;
 }
 
+// The error `:calc` leaves. What it quotes is a piece of the expression, which
+// under `:secret` is the value: `pin:secret:env:calc PIN` printed the PIN.
+std::string calc_error(const std::string& e, bool secret) {
+    const size_t open = e.find('\'');
+    const size_t close = e.rfind('\'');
+    if (secret && open != std::string::npos && open < close) {
+        return "CALC_ERR: " + e.substr(0, open + 1) + "[SECRET]" + e.substr(close);
+    }
+    return "CALC_ERR: " + e;
+}
+
 // ─── :version ───────────────────────────────────────────────────────────────
 
 // The integer at the start of `s` (after whitespace, with a sign), or 0.
@@ -608,13 +668,30 @@ void merge_sort(std::vector<SortItem>& v, std::vector<SortItem>& tmp, size_t lo,
 
 } // namespace
 
+// The text may be one of a list or a group that `:random`, `:geo` or `:i18n`
+// picks from first, or a default in the chain itself: the longest counts.
+//
+// safety: `:split` charges what the chain copied, and an inherited text was
+// copied before any chain ran: 500 children of one 100 KB list took 750 MB.
+size_t split_cost(const Value* value, const Meta& meta) {
+    if (marker_pos(meta.markers, "split") < 0) return 0;
+    const std::string sep = split_separator(meta.markers);
+    size_t most = value ? most_parts(*value, sep) : 0;
+    for (const std::string& text : meta.markers) most = std::max(most, count_parts(text, sep));
+    return most * kValueCost;
+}
+
 // ─── apply_markers ──────────────────────────────────────────────────────────
 
 void Resolver::apply_markers(Object& map, size_t index, const ObjectLookup& local, const Meta& meta,
-                             const std::string& path, size_t depth) {
+                             const std::string& path, size_t depth, bool in_secret) {
     const std::vector<std::string>& markers = meta.markers;
     const uint32_t mb = marker_bits(markers);
-    const bool secret = (mb & mk::SECRET) != 0;
+    // `own`: the key asks for its value to be masked. `secret`: no error may
+    // quote it — asked of the key's own chain alone, a key inside a `:secret`
+    // group quoted its value.
+    const bool own = (mb & mk::SECRET) != 0;
+    const bool secret = in_secret || own;
     const std::string key = map[index].key;
     Value& cur = map[index].value;
 
@@ -634,7 +711,9 @@ void Resolver::apply_markers(Object& map, size_t index, const ObjectLookup& loca
         }
         std::string target = value_to_string(cur);
         if (!allow_spam_access(key + "::" + target, static_cast<size_t>(max_calls), window_sec)) {
-            cur = Value::make_string("SPAM_ERR: '" + target + "' exceeded " + std::to_string(max_calls)
+            // safety: under `:secret` the target is the secret, and the error
+            // stays in the clear.
+            cur = Value::make_string("SPAM_ERR: '" + (secret ? std::string("[SECRET]") : target) + "' exceeded " + std::to_string(max_calls)
                                      + " calls per " + std::to_string(window_sec) + "s");
             return;
         }
@@ -658,12 +737,15 @@ void Resolver::apply_markers(Object& map, size_t index, const ObjectLookup& loca
                     const Array* a = pre->as_array();
                     const std::string* pre_path = a && a->size() == 2 ? (*a)[0].as_string() : nullptr;
                     if (pre_path && *pre_path == file) {
-                        cur = placed_document((*a)[1], depth, secret);
+                        cur = placed_document((*a)[1], depth, own);
                         return;
                     }
                 }
             }
-            JailResult j = jail_path(options.base_path.value_or("."), file);
+            // safety: under `:secret` a path is most often one by mistake
+            // (`password:secret:include hunter2`): no error quotes it.
+            const std::string shown = secret ? std::string("[SECRET]") : file;
+            JailResult j = jail_path(options.base_path.value_or("."), file, shown);
             if (!j.ok) {
                 cur = Value::make_string("INCLUDE_ERR: " + j.error);
                 return;
@@ -675,12 +757,12 @@ void Resolver::apply_markers(Object& map, size_t index, const ObjectLookup& loca
             }
             Value included;
             std::string err;
-            if (include_file(j.path, file, options, included, err)) cur = placed_document(std::move(included), depth, secret);
+            if (include_file(j.path, shown, options, included, err, secret)) cur = placed_document(std::move(included), depth, own);
             else cur = Value::make_string("INCLUDE_ERR: " + err);
         }
         // safety: the chain ends here, so `:secret` is applied here — a value
         // that was not a path (`k:secret:include 5`) stayed in the clear.
-        if (secret) mask_secret_value(cur);
+        if (own) mask_secret_value(cur);
         return;
     }
 
@@ -697,10 +779,13 @@ void Resolver::apply_markers(Object& map, size_t index, const ObjectLookup& loca
             const bool force_string = wants_string(meta);
             const int di = marker_pos(markers, "default");
             if (env_val && !env_val->empty()) {
-                cur = external_value(*env_val, force_string, secret);
+                // safety: a copy like any other. 100 000 keys that read one
+                // variable of 8 KB made 780 MB out of a document of 1.2 MB.
+                cur = charge_expansion(env_val->size()) ? external_value(*env_val, force_string, own)
+                                                        : Value::make_string(kLimitErr);
             } else if (di >= 0 && markers.size() > static_cast<size_t>(di) + 1) {
                 // Every part after `default`, rejoined with ':' (IPs, compound values).
-                cur = external_value(join_from(markers, static_cast<size_t>(di) + 1), force_string, secret);
+                cur = external_value(join_from(markers, static_cast<size_t>(di) + 1), force_string, own);
             } else {
                 cur = Value::make_null();
             }
@@ -743,7 +828,7 @@ void Resolver::apply_markers(Object& map, size_t index, const ObjectLookup& loca
                 char first = calc_expr->empty() ? ' ' : (*calc_expr)[0];
                 if (std::string_view("+-*/%").find(first) != std::string_view::npos) {
                     CalcResult r = safe_calc(format_number(n) + " " + *calc_expr);
-                    cur = r.ok ? number_value(r.value) : Value::make_string("CALC_ERR: " + r.error);
+                    cur = r.ok ? number_value(r.value) : Value::make_string(calc_error(r.error, secret));
                 } else {
                     cur = std::move(resolved);
                 }
@@ -836,7 +921,7 @@ void Resolver::apply_markers(Object& map, size_t index, const ObjectLookup& loca
                 if (dot_resolved.size() > kMaxCalcResolvedLen) { too_long(); return; }
             }
             CalcResult r = safe_calc(dot_resolved);
-            cur = r.ok ? number_value(r.value) : Value::make_string("CALC_ERR: " + r.error);
+            cur = r.ok ? number_value(r.value) : Value::make_string(calc_error(r.error, secret));
         }
     }
 
@@ -918,31 +1003,15 @@ void Resolver::apply_markers(Object& map, size_t index, const ObjectLookup& loca
     // ── :split[:SEP] ──
     if (mb & mk::SPLIT) {
         if (const std::string* sp = cur.as_string()) {
-            const std::string* kw = marker_after(markers, "split");
-            const std::string sep = kw ? delimiter_from_keyword(*kw) : std::string(",");
-            const std::string s = *sp;
             Array items;
-            auto add = [&](std::string_view part) {
-                std::string_view t = trim_view(part);
-                if (!t.empty()) items.push_back(cast_primitive(t));
-            };
-            if (sep.empty()) {
-                // Rust `str::split("")` yields every character.
-                for (size_t i = 0; i < s.size();) {
-                    size_t len = utf8_len(static_cast<unsigned char>(s[i]));
-                    add(std::string_view(s).substr(i, len));
-                    i += len;
-                }
-            } else {
-                size_t start = 0;
-                while (true) {
-                    size_t hit = s.find(sep, start);
-                    add(std::string_view(s).substr(start, (hit == std::string::npos ? s.size() : hit) - start));
-                    if (hit == std::string::npos) break;
-                    start = hit + sep.size();
-                }
-            }
-            cur = Value::make_array(std::move(items));
+            split_parts(*sp, split_separator(markers), [&](std::string_view t) { items.push_back(cast_primitive(t)); });
+            // safety: a text that was copied here is charged by its length,
+            // and each byte of `x,x,x` becomes a value many times its size:
+            // `k:ref:split big` on 10 000 lines took 2 GB. A text that stands
+            // in the document is not charged, as nothing repeats it.
+            const bool copied = (mb & (mk::ENV | mk::REF | mk::ALIAS | mk::SPAM)) != 0;
+            cur = copied && !charge_expansion(items.size() * kValueCost) ? Value::make_string(kLimitErr)
+                                                                         : Value::make_array(std::move(items));
         }
     }
 
@@ -972,7 +1041,7 @@ void Resolver::apply_markers(Object& map, size_t index, const ObjectLookup& loca
         bool empty = cur.is_null() || (cur.is_string() && cur.as_string()->empty());
         const int di = marker_pos(markers, "default");
         if (empty && markers.size() > static_cast<size_t>(di) + 1) {
-            cur = external_value(join_from(markers, static_cast<size_t>(di) + 1), wants_string(meta), secret);
+            cur = external_value(join_from(markers, static_cast<size_t>(di) + 1), wants_string(meta), own);
         }
     }
 
@@ -1125,7 +1194,7 @@ void Resolver::apply_markers(Object& map, size_t index, const ObjectLookup& loca
             if (s->empty()) {
                 use_fallback = true;
             } else {
-                JailResult j = jail_path(options.base_path.value_or("."), *s);
+                JailResult j = jail_path(options.base_path.value_or("."), *s, *s);
                 std::error_code ec;
                 use_fallback = !j.ok || !fs::exists(j.path, ec);
             }
@@ -1139,7 +1208,17 @@ void Resolver::apply_markers(Object& map, size_t index, const ObjectLookup& loca
         const std::string gen_type = gt ? *gt : std::string("uuid");
         const fs::path lock_path = options.base_path ? path_from_utf8(*options.base_path) / ".synx.lock"
                                                      : fs::path(".synx.lock");
-        if (std::optional<std::string> locked = read_lock_value(lock_path, key)) {
+        // safety: a cloned repository can ship the lock as a link to any file of
+        // the user's; `:once` then appended to it and read it back as values.
+        const bool usable = lock_usable(lock_path);
+        const std::string held = path_to_utf8(lock_path) + '\0' + key;
+        std::optional<std::string> locked;
+        if (usable) {
+            locked = read_lock_value(lock_path, key);
+        } else if (auto it = unsaved_once_values().find(held); it != unsaved_once_values().end()) {
+            locked = it->second;
+        }
+        if (locked) {
             cur = Value::make_string(std::move(*locked));
         } else {
             std::string generated;
@@ -1151,7 +1230,8 @@ void Resolver::apply_markers(Object& map, size_t index, const ObjectLookup& loca
             } else {
                 generated = generate_uuid();
             }
-            write_lock_value(lock_path, key, generated);
+            if (usable && lock_usable(lock_path)) write_lock_value(lock_path, key, generated);
+            else unsaved_once_values()[held] = generated;
             cur = Value::make_string(std::move(generated));
         }
     }
@@ -1175,7 +1255,8 @@ void Resolver::apply_markers(Object& map, size_t index, const ObjectLookup& loca
                 cur = Value::make_string("WATCH_ERR: max include depth (" + std::to_string(max_depth) + ") exceeded");
                 return;
             }
-            JailResult j = jail_path(options.base_path.value_or("."), file);
+            const std::string shown = secret ? std::string("[SECRET]") : file;
+            JailResult j = jail_path(options.base_path.value_or("."), file, shown);
             if (!j.ok) {
                 cur = Value::make_string("WATCH_ERR: " + j.error);
                 return;
@@ -1187,7 +1268,7 @@ void Resolver::apply_markers(Object& map, size_t index, const ObjectLookup& loca
             }
             const std::string* key_path = marker_after(markers, "watch");
             std::string content, err;
-            if (read_budgeted(j.path, file, content, err)) {
+            if (read_budgeted(j.path, shown, content, err)) {
                 if (key_path) {
                     std::string ext = path_to_utf8(j.path.extension());
                     if (!ext.empty() && ext[0] == '.') ext.erase(0, 1);
@@ -1207,7 +1288,7 @@ void Resolver::apply_markers(Object& map, size_t index, const ObjectLookup& loca
     // what gets masked. It used to sit after `:alias`: `t:secret:once` came out
     // as plain text and `:secret:format` formatted the mask. `:prompt` and
     // custom markers below still see only the mask.
-    if (secret) mask_secret_value(cur);
+    if (own) mask_secret_value(cur);
 
     // ── :prompt[:LABEL] — the subtree as SYNX in a labelled code fence ──
     if (mb & mk::PROMPT) {
@@ -1225,14 +1306,23 @@ void Resolver::apply_markers(Object& map, size_t index, const ObjectLookup& loca
             auto fn = options.marker_fns.find(markers[i]);
             if (fn == options.marker_fns.end() || !fn->second) continue;
             std::vector<std::string> args(markers.begin() + static_cast<std::ptrdiff_t>(i) + 1, markers.end());
-            cur = fn->second(key, args, cur);
+            Value given = cur;
+            if (secret) {
+                // safety: a custom marker sees the mask, not the secret — not
+                // the default it falls back to, and not a key of a `:secret`
+                // group, masked only with the group.
+                mask_secret_value(given);
+                auto d = std::find(args.begin(), args.end(), "default");
+                for (d = d == args.end() ? d : d + 1; d != args.end(); ++d) *d = "[SECRET]";
+            }
+            cur = fn->second(key, args, given);
             break;
         }
     }
 
     // ── constraints, always last ──
     if (meta.constraints) {
-        if (auto err = constraint_violation(key, cur, *meta.constraints)) {
+        if (auto err = constraint_violation(key, cur, *meta.constraints, in_secret)) {
             if (options.strict) std::fprintf(stderr, "synx: %s\n", err->c_str());
             cur = Value::make_string(std::move(*err));
         }

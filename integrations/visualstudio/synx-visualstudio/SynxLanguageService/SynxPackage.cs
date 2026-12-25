@@ -100,7 +100,8 @@ namespace SynxLanguageService
             if (!doc.FullName.EndsWith(".synx", StringComparison.OrdinalIgnoreCase)) return;
 
             var frozen = SynxCommands.Freeze(text);
-            var frozenPath = doc.FullName.Replace(".synx", ".static.synx");
+            // Replace(".synx", …) missed `.SYNX` and wrote over the source.
+            var frozenPath = Path.ChangeExtension(doc.FullName, ".static.synx");
             File.WriteAllText(frozenPath, frozen, System.Text.Encoding.UTF8);
             dte.ItemOperations.OpenFile(frozenPath);
         }

@@ -3,6 +3,7 @@
 #include "synx/engine.hpp"
 
 #include "engine_internal.hpp"
+#include "fs_links.hpp"
 #include "internal.hpp"
 #include "numfmt.hpp"
 #include "paths.hpp"
@@ -20,6 +21,7 @@
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -134,12 +136,13 @@ uint32_t marker_bits(const std::vector<std::string>& markers) noexcept {
         {"env", mk::ENV}, {"fallback", mk::FALLBACK}, {"format", mk::FORMAT}, {"geo", mk::GEO},
         {"i18n", mk::I18N}, {"import", mk::IMPORT}, {"include", mk::INCLUDE}, {"join", mk::JOIN},
         {"map", mk::MAP}, {"once", mk::ONCE}, {"prompt", mk::PROMPT}, {"random", mk::RANDOM},
-        {"ref", mk::REF}, {"replace", mk::REPLACE}, {"round", mk::ROUND}, {"secret", mk::SECRET},
+        {"ref", mk::REF}, {"replace", mk::REPLACE}, {"round", mk::ROUND},
         {"sort", mk::SORT}, {"spam", mk::SPAM}, {"split", mk::SPLIT}, {"sum", mk::SUM},
         {"unique", mk::UNIQUE}, {"version", mk::VERSION}, {"watch", mk::WATCH},
     };
     uint32_t bits = 0;
     for (const auto& m : markers) {
+        if (names_secret(m)) bits |= mk::SECRET;
         for (const auto& n : kNames) {
             if (m == n.first) { bits |= n.second; break; }
         }
@@ -240,6 +243,8 @@ struct ResolveState {
     size_t reads = 0;
     uint64_t read_bytes = 0;
     size_t expansion = 0;
+    std::unordered_map<std::string, bool> locks;
+    std::unordered_map<std::string, std::string> unsaved;
 };
 
 ResolveState& state() {
@@ -256,6 +261,8 @@ struct ResolveScope {
             s.reads = 0;
             s.read_bytes = 0;
             s.expansion = 0;
+            s.locks.clear();
+            s.unsaved.clear();
         }
         ++s.depth;
     }
@@ -265,6 +272,19 @@ struct ResolveScope {
 };
 
 } // namespace
+
+bool lock_usable(const fs::path& p) {
+    auto& locks = state().locks;
+    const std::string id = path_to_utf8(p);
+    // why: only a refusal is remembered. A lock that was usable, or not there,
+    // may be a link by the time it is opened: it is looked at before each one.
+    if (locks.count(id)) return false;
+    if (lock_is_own_file(p)) return true;
+    locks.emplace(id, false);
+    return false;
+}
+
+std::unordered_map<std::string, std::string>& unsaved_once_values() { return state().unsaved; }
 
 bool charge_expansion(size_t bytes) noexcept {
     ResolveState& s = state();
@@ -347,9 +367,9 @@ void mask_secret_value(Value& v) {
     v = Value::make_secret(value_to_string(v));
 }
 
-JailResult jail_path(std::string_view base, std::string_view file_path) {
+JailResult jail_path(std::string_view base, std::string_view file_path, std::string_view shown) {
     JailResult r;
-    std::string quoted = "'" + std::string(file_path) + "'";
+    std::string quoted = "'" + std::string(shown) + "'";
     if (!file_path.empty() && (file_path[0] == '/' || file_path[0] == '\\')) {
         r.error = "SECURITY: rooted paths are not allowed: " + quoted;
         return r;
@@ -364,7 +384,7 @@ JailResult jail_path(std::string_view base, std::string_view file_path) {
     // Windows; synx-core reaches the disk through a verbatim path, where these
     // are ordinary missing files.
     if (has_device_name(file_path)) {
-        r.error = "file not found: " + std::string(file_path);
+        r.error = "file not found: " + std::string(shown);
         return r;
     }
 #endif
@@ -372,24 +392,21 @@ JailResult jail_path(std::string_view base, std::string_view file_path) {
     // safety: a base that cannot be resolved refuses instead of jailing nothing.
     if (base.empty()) base = ".";
     fs::path base_path = path_from_utf8(base);
-    fs::path base_canonical = fs::canonical(base_path, ec);
-    if (ec) {
+    const std::optional<fs::path> base_real = real_path(base_path);
+    if (!base_real) {
         r.error = "SECURITY: base directory not found: '" + std::string(base) + "'";
         return r;
     }
-    const bool canonical_base = true;
+    const fs::path& base_canonical = *base_real;
     fs::path full = base_canonical / fp;
 #if defined(_WIN32)
     // Rust's canonical path on Windows is verbatim (`\\?\C:\…`), and pushing
     // onto a verbatim path resolves `.` and `..` lexically — so `../x` is
     // reported as escaping the base rather than as traversal, as on Unix.
-    if (canonical_base) full = full.lexically_normal();
-#else
-    (void)canonical_base;
+    full = full.lexically_normal();
 #endif
-    ec.clear();
-    fs::path full_canonical = fs::canonical(full, ec);
-    if (ec) {
+    const std::optional<fs::path> full_real = real_path(full);
+    if (!full_real) {
         // The file may not exist yet — at least verify no `..` escapes, judged
         // by the path as the document wrote it: a base named `a..b` is no
         // traversal.
@@ -407,12 +424,12 @@ JailResult jail_path(std::string_view base, std::string_view file_path) {
         r.path = full;
         return r;
     }
-    if (!path_starts_with(full_canonical, base_canonical)) {
+    if (!path_starts_with(*full_real, base_canonical)) {
         r.error = "SECURITY: path escapes base directory: " + quoted;
         return r;
     }
     r.ok = true;
-    r.path = full_canonical;
+    r.path = *full_real;
     return r;
 }
 
@@ -474,7 +491,7 @@ bool read_budgeted(const fs::path& p, std::string_view shown, std::string& out, 
 }
 
 bool include_file(const fs::path& full, std::string_view shown, const Options& options, Value& out,
-                  std::string& error) {
+                  std::string& error, bool in_secret) {
     ResolveState& s = state();
     for (const auto& open : s.chain) {
         if (open == full) {
@@ -490,16 +507,17 @@ bool include_file(const fs::path& full, std::string_view shown, const Options& o
     s.chain.push_back(full);
     std::string text;
     bool ok = read_budgeted(full, shown, text, error);
-    if (ok) out = load_synx_file(text, full, options);
+    if (ok) out = load_synx_file(text, full, options, in_secret);
     state().chain.pop_back();
     return ok;
 }
 
-Value load_synx_file(const std::string& text, const fs::path& file, const Options& options) {
+Value load_synx_file(const std::string& text, const fs::path& file, const Options& options, bool in_secret) {
     ParseResult included = parse(text);
     if (included.mode == Mode::Active) {
         Options child = options;
         child._include_depth += 1;
+        child._in_secret = in_secret;
         fs::path parent = file.parent_path();
         if (!parent.empty()) child.base_path = path_to_utf8(parent);
         resolve(included, child);
@@ -576,7 +594,8 @@ bool pattern_rejects(const std::string& pattern, const std::string& s) {
 
 // ─── constraints ────────────────────────────────────────────────────────────
 
-std::optional<std::string> constraint_violation(std::string_view key_sv, const Value& val, const Constraints& c) {
+std::optional<std::string> constraint_violation(std::string_view key_sv, const Value& val, const Constraints& c,
+                                                bool in_secret) {
     const std::string key(key_sv);
     auto join_enum = [&]() {
         std::string joined;
@@ -632,11 +651,12 @@ std::optional<std::string> constraint_violation(std::string_view key_sv, const V
     else if (val.is_float()) { n = *val.as_float(); have_n = true; }
     else if (text_of && (c.min || c.max)) { n = static_cast<double>(char_count(*text_of)); have_n = true; }
     if (have_n) {
+        auto shown = [&] { return in_secret && (val.is_int() || val.is_float()) ? std::string("[SECRET]") : display_f64(n); };
         if (c.min && n < *c.min) {
-            return "CONSTRAINT_ERR: '" + key + "' value " + display_f64(n) + " is below min " + display_f64(*c.min);
+            return "CONSTRAINT_ERR: '" + key + "' value " + shown() + " is below min " + display_f64(*c.min);
         }
         if (c.max && n > *c.max) {
-            return "CONSTRAINT_ERR: '" + key + "' value " + display_f64(n) + " exceeds max " + display_f64(*c.max);
+            return "CONSTRAINT_ERR: '" + key + "' value " + shown() + " exceeds max " + display_f64(*c.max);
         }
     }
     if (c.pattern && c.pattern->size() <= 256 && text_of) {
@@ -649,7 +669,7 @@ std::optional<std::string> constraint_violation(std::string_view key_sv, const V
 
 // ─── resolution walk ────────────────────────────────────────────────────────
 
-void Resolver::resolve_value(Value& value, std::string& path, size_t depth) {
+void Resolver::resolve_value(Value& value, std::string& path, size_t depth, bool in_secret) {
     Object* map = value.as_object_mut();
     if (!map) return;
     if (depth >= kMaxResolveDepth) {
@@ -674,9 +694,11 @@ void Resolver::resolve_value(Value& value, std::string& path, size_t depth) {
     }
     for (size_t i = 0; i < count; ++i) {
         Value& child = (*map)[i].value;
+        bool child_in_secret = in_secret;
         if (!originals.empty()) {
             auto it = originals.find((*map)[i].key);
             if (it != originals.end()) {
+                child_in_secret = true;
                 child = std::move(it->second);
                 originals.erase(it);
                 if (child.is_object() || child.is_array()) {
@@ -692,14 +714,14 @@ void Resolver::resolve_value(Value& value, std::string& path, size_t depth) {
             if (base_len > 0) path.push_back('.');
             push_key_segment(path, (*map)[i].key);
             if (child.is_object()) {
-                resolve_value(child, path, depth + 1);
+                resolve_value(child, path, depth + 1, child_in_secret);
             } else {
                 Array& arr = *child.as_array_mut();
                 const size_t list_len = path.size();
                 for (size_t idx = 0; idx < arr.size(); ++idx) {
                     if (!arr[idx].is_object()) continue;
                     push_item_segment(path, idx);
-                    resolve_value(arr[idx], path, depth + 1);
+                    resolve_value(arr[idx], path, depth + 1, child_in_secret);
                     path.resize(list_len);
                 }
             }
@@ -708,7 +730,7 @@ void Resolver::resolve_value(Value& value, std::string& path, size_t depth) {
         if (!mm) continue;
         const Meta* meta = mm->get((*map)[i].key);
         if (!meta) continue;
-        apply_markers(*map, i, local, *meta, path, depth);
+        apply_markers(*map, i, local, *meta, path, depth, in_secret);
     }
     // Then `{…}` interpolation over the object's strings.
     for (size_t i = 0; i < count; ++i) {
@@ -881,6 +903,32 @@ size_t meta_map_cost(const MetaMap& mm) {
     return cost;
 }
 
+// The group the rest of a metadata path (`.a.#0`, or nothing) names in a value.
+const Object* group_below(const Value* value, std::string_view rest) {
+    if (!rest.empty() && rest.front() == '.') rest.remove_prefix(1);
+    for (const std::string& seg : meta_path_segments(rest)) {
+        if (!value) return nullptr;
+        if (const Array* arr = value->as_array()) {
+            uint64_t idx = 0;
+            if (seg.empty() || seg[0] != '#' || !parse_u64(std::string_view(seg).substr(1), idx) || idx >= arr->size()) {
+                return nullptr;
+            }
+            value = &(*arr)[static_cast<size_t>(idx)];
+            continue;
+        }
+        const Object* obj = value->as_object();
+        value = nullptr;
+        if (obj) {
+            for (const auto& p : *obj) {
+                if (p.key != seg) continue;
+                value = &p.value;
+                break;
+            }
+        }
+    }
+    return value ? value->as_object() : nullptr;
+}
+
 // The first two segments of a metadata path (`parent.field`), or empty for a
 // path of one segment. A `.` escaped with `\` is part of its segment.
 std::string_view two_segment_head(std::string_view path) {
@@ -916,6 +964,11 @@ void apply_inheritance(Value& root, MetadataTree& metadata) {
     }
     Object* map = root.as_object_mut();
     if (!map || inherits.empty()) return;
+    // Root groups marked `:secret`: what is inherited from them stays secret.
+    std::unordered_set<std::string> secret_groups;
+    for (const auto& e : *root_meta) {
+        if (e.second.is_secret()) secret_groups.insert(e.first);
+    }
     // perf: the declarations nested under each `object.field`, found once.
     std::unordered_map<std::string, std::vector<std::string>> nested_index;
     for (const auto& me : metadata) {
@@ -959,11 +1012,25 @@ void apply_inheritance(Value& root, MetadataTree& metadata) {
             const std::string& from = s.second ? *s.second : child_key;
             if (const MetaMap* mm = metadata.get(key_segment(from))) {
                 if (const Meta* m = mm->get(k)) {
-                    if (s.second && !charge_expansion(meta_cost(k, *m))) {
+                    if (s.second && !charge_expansion(meta_cost(k, *m) + split_cost(merged.get(k), *m))) {
                         within_budget = false;
                         break;
                     }
                     top.insert_or_assign(k, *m);
+                }
+            }
+            // safety: a copy of a field of a `:secret` group is that field. The
+            // copies were taken before the group was masked and carried no mark
+            // of their own, so the child printed all the parent hid.
+            if (s.second && secret_groups.count(*s.second)) {
+                const Meta* declared = top.get(k);
+                if (!declared || !declared->is_secret()) {
+                    if (!charge_expansion(2 * kValueCost + k.size())) {
+                        within_budget = false;
+                        break;
+                    }
+                    Meta& m = top[k];
+                    m.markers.insert(m.markers.begin(), "secret");
                 }
             }
             if (s.second) {
@@ -974,11 +1041,17 @@ void apply_inheritance(Value& root, MetadataTree& metadata) {
                 for (const std::string& p : found->second) {
                     const MetaMap* mm = metadata.get(p);
                     if (!mm) continue;
-                    if (!charge_expansion(meta_map_cost(*mm) + p.size())) {
+                    std::string_view rest = std::string_view(p).substr(prefix.size());
+                    size_t split = 0;
+                    if (const Object* group = group_below(merged.get(k), rest)) {
+                        for (const auto& pair : *group) {
+                            if (const Meta* m = mm->get(pair.key)) split += split_cost(&pair.value, *m);
+                        }
+                    }
+                    if (!charge_expansion(meta_map_cost(*mm) + p.size() + split)) {
                         within_budget = false;
                         break;
                     }
-                    std::string_view rest = std::string_view(p).substr(prefix.size());
                     nested.emplace_back(key_segment(child_key) + "." + key_segment(k) + std::string(rest), *mm);
                 }
                 if (!within_budget) break;
@@ -1005,6 +1078,64 @@ void apply_inheritance(Value& root, MetadataTree& metadata) {
     }
 }
 
+// The object a metadata path names, or nullptr.
+Object* object_at_path(Value& root, std::string_view path) {
+    Object* current = root.as_object_mut();
+    const std::vector<std::string> segs = meta_path_segments(path);
+    for (size_t i = 0; current && i < segs.size(); ++i) {
+        Value* v = find_in(*current, segs[i]);
+        if (!v) return nullptr;
+        if (Array* arr = v->as_array_mut()) {
+            // A list is on a path only through one of its items.
+            uint64_t idx = 0;
+            if (++i >= segs.size() || segs[i].empty() || segs[i][0] != '#'
+                || !parse_u64(std::string_view(segs[i]).substr(1), idx) || idx >= arr->size()) {
+                return nullptr;
+            }
+            v = &(*arr)[static_cast<size_t>(idx)];
+        }
+        current = v->as_object_mut();
+    }
+    return current;
+}
+
+// safety: every line under the dash belongs to the item, so in `- db:secret` /
+// `    pass hunter2` the marker had nothing to hide — `db` is an empty group —
+// and `pass`, written as if it were in `db`, was printed. Each key of such an
+// item is given the marker itself, first in its chain.
+void spread_item_secrets(Value& root, MetadataTree& metadata) {
+    std::vector<std::string> items;
+    for (const auto& me : metadata) {
+        if (me.first.find(".#") == std::string::npos) continue;
+        for (const auto& e : me.second) {
+            if (e.second.is_only_secret()) {
+                items.push_back(me.first);
+                break;
+            }
+        }
+    }
+    for (const std::string& path : items) {
+        const Object* item = object_at_path(root, path);
+        MetaMap* mm = metadata.get(path);
+        if (!item || !mm || item->empty()) continue;
+        const Pair& head = item->front();
+        const Meta* opens = mm->get(head.key);
+        if (!opens || !opens->is_only_secret()) continue;
+        // A head without a value is an empty group, or with a type what that
+        // type makes of an empty text: `- db(object):secret` is `""`.
+        const Object* group = head.value.as_object();
+        const std::string* text = head.value.as_string();
+        const std::string hint = opens->type_hint.value_or("");
+        const bool empty = (group && group->empty()) || (text && text->empty())
+                           || ((hint == "int" || hint == "float" || hint == "bool") && head.value == detail::cast_typed("", hint));
+        if (!empty) continue;
+        for (size_t i = 1; i < item->size(); ++i) {
+            Meta& declared = (*mm)[(*item)[i].key];
+            if (!declared.is_secret()) declared.markers.insert(declared.markers.begin(), "secret");
+        }
+    }
+}
+
 } // namespace
 
 // The `:secret` pre-pass: every value under `:secret` is masked before any
@@ -1021,7 +1152,7 @@ void mask_secret_literals(Value& value, const MetadataTree& metadata, std::strin
     if (!map) return;
     if (const MetaMap* mm = metadata.get(path)) {
         for (const auto& e : *mm) {
-            if (!e.second.has_marker("secret")) continue;
+            if (!e.second.is_secret()) continue;
             if (Value* v = find_in(*map, e.first)) {
                 if (v->is_secret() || v->is_null()) continue;
                 Value masked = *v;
@@ -1047,9 +1178,21 @@ void mask_secret_subtree(Value& child, const MetadataTree& metadata, std::string
     } else if (Array* arr = child.as_array_mut()) {
         const size_t list_len = path.size();
         for (size_t idx = 0; idx < arr->size(); ++idx) {
-            if (!(*arr)[idx].is_object()) continue;
+            Value& item = (*arr)[idx];
+            if (!item.is_object() && !item.is_string()) continue;
             push_item_segment(path, idx);
-            mask_secret_literals((*arr)[idx], metadata, path, originals);
+            if (item.is_object()) {
+                mask_secret_literals(item, metadata, path, originals);
+            } else if (const MetaMap* mm = metadata.get(path)) {
+                // `- token:secret hunter2` with nothing under it is a text and
+                // has no turn of its own: it stays masked.
+                for (const auto& e : *mm) {
+                    if (e.second.is_secret()) {
+                        mask_secret_value(item);
+                        break;
+                    }
+                }
+            }
             path.resize(list_len);
         }
     }
@@ -1083,7 +1226,7 @@ void validate_fields(Value& value, const IndexMap<Constraints>& constraints, con
             const std::string* s = val.as_string();
             bool already = s && (s->rfind("CONSTRAINT_ERR:", 0) == 0 || s->rfind("TYPE_ERR:", 0) == 0);
             if (!already) {
-                if (auto err = constraint_violation(p.key, val, *c)) {
+                if (auto err = constraint_violation(p.key, val, *c, options._in_secret)) {
                     report(options, *err);
                     val = Value::make_string(std::move(*err));
                 }
@@ -1113,11 +1256,11 @@ IndexMap<Value> load_includes(const std::vector<IncludeDirective>& directives, c
     const std::string base = options.base_path.value_or(".");
     if (options._include_depth >= options.max_include_depth.value_or(kDefaultMaxIncludeDepth)) return map;
     for (const auto& inc : directives) {
-        JailResult j = jail_path(base, inc.path);
+        JailResult j = jail_path(base, inc.path, inc.path);
         if (!j.ok || !check_file_size(j.path).empty()) continue;
         Value included;
         std::string err;
-        if (include_file(j.path, inc.path, options, included, err)) map.insert_or_assign(inc.alias, std::move(included));
+        if (include_file(j.path, inc.path, options, included, err, options._in_secret)) map.insert_or_assign(inc.alias, std::move(included));
     }
     return map;
 }
@@ -1141,10 +1284,37 @@ bool is_contained_relative(std::string_view path) {
     }
 }
 
+// Where `!use` may read `file`: its real path, nothing when there is no such
+// file, or `escapes` when a link leads it out of the base directory.
+// safety: a link in `synx_packages` had any file of the user's read as a
+// package. A host that names a packages path vouches for what is in it.
+struct PackageFile {
+    std::optional<fs::path> file;
+    bool escapes = false;
+};
+
+PackageFile package_file(const fs::path& file, const Options& options) {
+    PackageFile out;
+    std::optional<fs::path> real = real_path(file);
+    if (!options.packages_path) {
+        if (!real) return out;
+        const std::string base = options.base_path.value_or(".");
+        const std::optional<fs::path> jail = real_path(path_from_utf8(base.empty() ? std::string(".") : base));
+        if (!jail || !path_starts_with(*real, *jail)) {
+            out.escapes = true;
+            return out;
+        }
+    }
+    const fs::path found = real ? *real : file;
+    std::error_code ec;
+    if (fs::is_regular_file(found, ec)) out.file = found;
+    return out;
+}
+
 // `main` / `entry` of `synx-pkg.synx`, if the manifest names a contained one.
-std::optional<fs::path> read_manifest_main(const fs::path& pkg_dir) {
+std::optional<fs::path> read_manifest_main(const fs::path& manifest, const fs::path& pkg_dir) {
     std::string text, err;
-    if (!read_text(pkg_dir / "synx-pkg.synx", "", text, err)) return std::nullopt;
+    if (!check_file_size(manifest).empty() || !read_budgeted(manifest, "", text, err)) return std::nullopt;
     size_t start = 0;
     while (start <= text.size()) {
         size_t nl = text.find('\n', start);
@@ -1172,16 +1342,27 @@ IndexMap<Value> load_packages(const std::vector<UseDirective>& directives, const
     const fs::path pkg_root = path_from_utf8(options.base_path.value_or("."))
                             / path_from_utf8(options.packages_path.value_or("./synx_packages"));
     for (const auto& ud : directives) {
-        if (!is_contained_relative(ud.package)) continue;
-        fs::path pkg_dir = pkg_root / path_from_utf8(ud.package);
-        fs::path entry = read_manifest_main(pkg_dir).value_or(pkg_dir / "src" / "main.synx");
-        std::error_code ec;
-        if (!fs::is_regular_file(entry, ec) || !check_file_size(entry).empty()) continue;
-        fs::path opened = fs::canonical(entry, ec);
-        if (ec) opened = entry;
+        // safety: the alias becomes a key of the document.
+        const std::string& as = ud.alias;
+        if (!is_contained_relative(ud.package) || as == "__proto__" || as == "constructor" || as == "prototype") continue;
+        const fs::path pkg_dir = pkg_root / path_from_utf8(ud.package);
+        const PackageFile manifest = package_file(pkg_dir / "synx-pkg.synx", options);
+        std::optional<fs::path> named;
+        if (manifest.file) named = read_manifest_main(*manifest.file, pkg_dir);
+        const PackageFile entry = manifest.escapes
+                                      ? manifest
+                                      : package_file(named.value_or(pkg_dir / "src" / "main.synx"), options);
+        if (entry.escapes) {
+            // why: said, unlike a package that is not there: a linked package
+            // used to load, and `packages_path` is the way to have it again.
+            map.insert_or_assign(ud.alias, Value::make_string(
+                "INCLUDE_ERR: SECURITY: package path escapes base directory: '" + ud.package + "'"));
+            continue;
+        }
+        if (!entry.file || !check_file_size(*entry.file).empty()) continue;
         Value included;
         std::string err;
-        if (include_file(opened, ud.package, options, included, err)) map.insert_or_assign(ud.alias, std::move(included));
+        if (include_file(*entry.file, ud.package, options, included, err, options._in_secret)) map.insert_or_assign(ud.alias, std::move(included));
     }
     return map;
 }
@@ -1226,11 +1407,12 @@ void resolve(ParseResult& result, const Options& options) {
                 if (options._include_depth >= options.max_include_depth.value_or(kDefaultMaxIncludeDepth)) continue;
                 const std::string* file = p.value.as_string();
                 if (!file) continue;
-                JailResult j = jail_path(base, *file);
+                JailResult j = jail_path(base, *file, *file);
                 if (!j.ok || !check_file_size(j.path).empty()) continue;
+                const bool secret = options._in_secret || meta->is_secret();
                 Value included;
                 std::string err;
-                if (!include_file(j.path, *file, options, included, err)) continue;
+                if (!include_file(j.path, *file, options, included, err, secret)) continue;
                 // perf: the key's `:include` marker takes this result instead of
                 // resolving the file again (each level twice cost 2^depth).
                 Array pre;
@@ -1240,7 +1422,7 @@ void resolve(ParseResult& result, const Options& options) {
                 // safety: the tree is also what `{leaf:key}` reads. Under
                 // `:secret` that scope gets the masked tree, or `x {password:db}`
                 // printed what `db:secret:include` hid.
-                if (meta->has_marker("secret")) mask_secret_value(included);
+                if (secret) mask_secret_value(included);
                 includes.emplace(p.key, std::move(included));
             }
         }
@@ -1262,6 +1444,7 @@ void resolve(ParseResult& result, const Options& options) {
                                        [](const Pair& p) { return !p.key.empty() && p.key[0] == '_'; }),
                         root_map->end());
     }
+    spread_item_secrets(result.root, metadata);
     SecretOriginals secret_originals;
     {
         std::string path;
@@ -1278,7 +1461,7 @@ void resolve(ParseResult& result, const Options& options) {
         }
         Resolver r{options, result.root, root_lookup, metadata, includes, preresolved, scope, secret_originals};
         std::string path;
-        r.resolve_value(result.root, path, 0);
+        r.resolve_value(result.root, path, 0, options._in_secret);
     }
 
     if (!constraint_registry.empty() || !type_registry.empty()) {

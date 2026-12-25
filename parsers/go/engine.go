@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,6 +48,10 @@ type resolveShared struct {
 	reads int
 	// readBytes: bytes read so far.
 	readBytes int64
+	// expansion: bytes markers have added (see maxResolveExpansionBytes).
+	expansion int
+	// unsaved: `:once` values of a lock file that may not be written.
+	unsaved map[string]string
 }
 
 // enter opens `full` for resolution, or returns why not: the file is already
@@ -167,8 +172,6 @@ func markerBits(markers []string) uint32 {
 			bits |= mkReplace
 		case "round":
 			bits |= mkRound
-		case "secret":
-			bits |= mkSecret
 		case "sort":
 			bits |= mkSort
 		case "spam":
@@ -183,6 +186,10 @@ func markerBits(markers []string) uint32 {
 			bits |= mkVersion
 		case "watch":
 			bits |= mkWatch
+		default:
+			if namesSecret(m) {
+				bits |= mkSecret
+			}
 		}
 	}
 	return bits
@@ -206,14 +213,20 @@ func markerArg(markers []string, idx, off int) (string, bool) {
 }
 
 type resolver struct {
+	// depth: how deep the object whose key is being resolved sits.
+	depth int
+	// inSecret: does that object lie in a group under `:secret`?
+	inSecret    bool
 	opts        Options
 	meta        *MetadataTree
 	includes    *Object
 	rootValue   Value
 	root        *Object
 	rootSpecial []string
-	path        []byte
-	rng         *rand.Rand
+	// special: the special keys of the objects `:calc` has met.
+	special map[*Object]specialKeys
+	path    []byte
+	rng     *rand.Rand
 	// preIncludes holds what the `:include` pre-pass resolved for a root key.
 	// It is kept apart from the `{key:alias}` map, so `{x:include}` still
 	// sees exactly the includes the document declares.
@@ -275,7 +288,8 @@ func Resolve(result *ParseResult, opts Options) {
 				if errText != "" || checkFileSize(full) != "" {
 					continue
 				}
-				included, errText := r.includeFile(full, full, path.V)
+				secret := r.opts.inSecret || m.isSecret()
+				included, errText := r.includeFile(full, full, path.V, secret)
 				if errText != "" {
 					continue
 				}
@@ -287,7 +301,7 @@ func Resolve(result *ParseResult, opts Options) {
 					// `:secret` that scope gets the masked tree, or
 					// `x {password:db}` printed what `db:secret:include` hid.
 					alias := included
-					if hasMarker(m.Markers, "secret") {
+					if secret {
 						alias = maskSecretValue(CloneValue(included))
 					}
 					r.includes.Set(key, alias)
@@ -307,12 +321,13 @@ func Resolve(result *ParseResult, opts Options) {
 	cons := map[string]*Constraints{}
 	r.collectRegistries(result.Root, types, cons, 0)
 
-	applyInheritance(result.Root, meta)
+	applyInheritance(result.Root, meta, opts.shared)
 	if r.root != nil {
 		r.root.retain(func(k string) bool { return !strings.HasPrefix(k, "_") })
 	}
 
 	// Every value under `:secret` is masked before anything can read it.
+	r.spreadItemSecrets()
 	r.path = r.path[:0]
 	r.maskSecretLiterals(result.Root)
 
@@ -323,7 +338,7 @@ func Resolve(result *ParseResult, opts Options) {
 			}
 		}
 		r.path = r.path[:0]
-		r.resolveObject(r.root, 0)
+		r.resolveObject(r.root, 0, r.opts.inSecret)
 	}
 
 	r.validateFields(result.Root, cons, types)
@@ -365,7 +380,7 @@ func (r *resolver) maxIncludeDepth() int {
 // file's canonical path, by which a cycle is known; `shown` is the path as the
 // document wrote it. The second result is the reason the file was refused: it
 // is already being resolved, or the document has read its budget.
-func (r *resolver) includeFile(opened, path, shown string) (Value, string) {
+func (r *resolver) includeFile(opened, path, shown string, secret bool) (Value, string) {
 	shared := r.opts.shared
 	if errText := shared.enter(opened, shown); errText != "" {
 		return nil, errText
@@ -375,7 +390,7 @@ func (r *resolver) includeFile(opened, path, shown string) (Value, string) {
 	if errText != "" {
 		return nil, errText
 	}
-	return r.parseIncluded(text, path), ""
+	return r.parseIncluded(text, path, secret), ""
 }
 
 // readBudgeted reads a file for `:include`, `!include`, `!use` or `:watch`,
@@ -409,11 +424,12 @@ func (r *resolver) readBudgeted(full, shown string) (string, string) {
 }
 
 // parseIncluded parses an included file and resolves it when it is active.
-func (r *resolver) parseIncluded(text, full string) Value {
+func (r *resolver) parseIncluded(text, full string, secret bool) Value {
 	included := Parse(text)
 	if included.Mode == ModeActive {
 		child := r.opts
 		child.IncludeDepth++
+		child.inSecret = secret
 		child.BasePath = parentDir(full)
 		Resolve(&included, child)
 	}
@@ -441,7 +457,7 @@ func (r *resolver) pushItem(idx int) {
 	r.path = strconv.AppendInt(r.path, int64(idx), 10)
 }
 
-func (r *resolver) resolveObject(obj *Object, depth int) {
+func (r *resolver) resolveObject(obj *Object, depth int, inGroup bool) {
 	if depth >= MaxResolveDepth {
 		for i := range obj.pairs {
 			obj.pairs[i].Value = String("NESTING_ERR: maximum object nesting depth exceeded")
@@ -463,7 +479,9 @@ func (r *resolver) resolveObject(obj *Object, depth int) {
 		if i >= len(obj.pairs) {
 			break
 		}
-		if original, ok := originals[obj.pairs[i].Key]; ok {
+		original, masked := originals[obj.pairs[i].Key]
+		childInSecret := inGroup || masked
+		if masked {
 			delete(originals, obj.pairs[i].Key)
 			obj.pairs[i].Value = original
 			if isContainer(original) {
@@ -476,7 +494,7 @@ func (r *resolver) resolveObject(obj *Object, depth int) {
 		switch child := obj.pairs[i].Value.(type) {
 		case ObjectValue:
 			r.pushKey(obj.pairs[i].Key)
-			r.resolveObject(child.V, depth+1)
+			r.resolveObject(child.V, depth+1, childInSecret)
 			r.path = r.path[:baseLen]
 		case ArrayValue:
 			r.pushKey(obj.pairs[i].Key)
@@ -484,7 +502,7 @@ func (r *resolver) resolveObject(obj *Object, depth int) {
 			for idx, item := range child.V {
 				if o, ok := item.(ObjectValue); ok {
 					r.pushItem(idx)
-					r.resolveObject(o.V, depth+1)
+					r.resolveObject(o.V, depth+1, childInSecret)
 					r.path = r.path[:listLen]
 				}
 			}
@@ -498,6 +516,8 @@ func (r *resolver) resolveObject(obj *Object, depth int) {
 		if !ok {
 			continue
 		}
+		r.depth = depth
+		r.inSecret = inGroup
 		r.applyMarkers(obj, key, meta, string(r.path))
 	}
 
@@ -507,7 +527,16 @@ func (r *resolver) resolveObject(obj *Object, depth int) {
 		if !ok || strings.IndexByte(s.V, '{') < 0 {
 			continue
 		}
-		if out := r.resolveInterpolation(s.V, obj); out != s.V {
+		// safety: the text may grow by what is left of the budget and no
+		// further — one 4 MiB value named from 600 keys was 2.4 GiB.
+		shared := r.opts.shared
+		out, fits := r.resolveInterpolation(s.V, obj, len(s.V)+shared.room())
+		switch {
+		case !fits:
+			shared.spend()
+			obj.pairs[i].Value = String(limitErr)
+		case out != s.V:
+			shared.charge(max(0, len(out)-len(s.V)))
 			obj.pairs[i].Value = String(out)
 		}
 	}
@@ -521,13 +550,25 @@ func (r *resolver) lookupEnv(name string) (string, bool) {
 	return os.LookupEnv(name)
 }
 
-func calcErr(msg string) Value { return String("CALC_ERR: " + msg) }
+// calcErr is the error `:calc` leaves. What it quotes is a piece of the
+// expression, which under `:secret` is the value.
+func calcErr(msg string, secret bool) Value {
+	open, end := strings.IndexByte(msg, '\''), strings.LastIndexByte(msg, '\'')
+	if secret && open >= 0 && open < end {
+		msg = msg[:open+1] + secretMask + msg[end:]
+	}
+	return String("CALC_ERR: " + msg)
+}
 
 const calcTooLong = "CALC_ERR: resolved expression too long (max 65536 bytes)"
 
 func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string) {
 	markers := meta.Markers
 	mb := markerBits(markers)
+	// safety: an engine error stays readable under `:secret`, so it must not
+	// quote what it failed on. Asked of the key's own chain alone, a key inside
+	// a `:secret` group quoted it.
+	secret := r.inSecret || mb&mkSecret != 0
 	get := func() (Value, bool) { return obj.Get(key) }
 	set := func(v Value) { obj.Set(key, v) }
 
@@ -555,15 +596,19 @@ func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string
 			target = valueToString(v)
 		}
 		if !allowSpamAccess(key+"::"+target, maxCalls, windowSec) {
-			set(String(fmt.Sprintf("SPAM_ERR: '%s' exceeded %d calls per %ds", target, maxCalls, windowSec)))
+			shown := target
+			if secret {
+				shown = "[SECRET]"
+			}
+			set(String(fmt.Sprintf("SPAM_ERR: '%s' exceeded %d calls per %ds", shown, maxCalls, windowSec)))
 			return
 		}
 		if v, ok := get(); ok {
 			t := valueToString(v)
 			if res, ok := deepGet(r.rootValue, t); ok {
-				set(CloneValue(res))
+				set(r.opts.shared.budgetedCopy(res, r.depth))
 			} else if res, ok := obj.Get(t); ok {
-				set(CloneValue(res))
+				set(r.opts.shared.budgetedCopy(res, r.depth))
 			}
 		}
 	}
@@ -577,12 +622,8 @@ func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string
 					set(String(fmt.Sprintf("INCLUDE_ERR: max include depth (%d) exceeded", maxDepth)))
 					return
 				}
-				// `:include` with `:secret` masks the leaves of the included tree.
 				place := func(root Value) {
-					if mb&mkSecret != 0 {
-						root = maskSecretValue(root)
-					}
-					set(root)
+					set(placedDocument(root, r.depth, mb&mkSecret != 0))
 				}
 				if path == "" {
 					if pre, ok := r.preIncludes[key]; ok && pre.path == filePath.V {
@@ -590,7 +631,11 @@ func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string
 						return
 					}
 				}
-				full, errText := jailPath(r.basePath(), filePath.V)
+				shown := filePath.V
+				if secret {
+					shown = secretMask
+				}
+				full, errText := jailPathShown(r.basePath(), filePath.V, shown)
 				if errText != "" {
 					set(String("INCLUDE_ERR: " + errText))
 					return
@@ -599,13 +644,18 @@ func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string
 					set(String("INCLUDE_ERR: " + errText))
 					return
 				}
-				included, errText := r.includeFile(full, full, filePath.V)
+				included, errText := r.includeFile(full, full, shown, secret)
 				if errText != "" {
 					set(String("INCLUDE_ERR: " + errText))
 					return
 				}
 				place(included)
 			}
+		}
+		// safety: the chain ends here, so `:secret` is applied here — a value
+		// that was not a path (`k:secret:include 5`) stayed in the clear.
+		if v, ok := get(); ok && mb&mkSecret != 0 {
+			set(maskSecretValue(v))
 		}
 		return
 	}
@@ -619,7 +669,13 @@ func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string
 				di := markerIndex(markers, "default")
 				switch {
 				case found && envVal != "":
-					set(castEngineText(envVal, forceString))
+					// safety: a copy like any other. 100 000 keys that read one
+					// variable of 8 KB made 780 MB out of a document of 1.2 MB.
+					if r.opts.shared.charge(len(envVal)) {
+						set(castEngineText(envVal, forceString))
+					} else {
+						set(String(limitErr))
+					}
 				case di >= 0 && len(markers) > di+1:
 					set(castEngineText(strings.Join(markers[di+1:], ":"), forceString))
 				default:
@@ -660,9 +716,9 @@ func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string
 			if target, ok := v.(StringValue); ok {
 				var resolved Value = Null
 				if res, ok := deepGet(r.rootValue, target.V); ok {
-					resolved = CloneValue(res)
+					resolved = r.opts.shared.budgetedCopy(res, r.depth)
 				} else if res, ok := obj.Get(target.V); ok {
-					resolved = CloneValue(res)
+					resolved = r.opts.shared.budgetedCopy(res, r.depth)
 				}
 				done := false
 				if mb&mkCalc != 0 {
@@ -677,7 +733,7 @@ func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string
 								if res.OK {
 									set(numberValue(res.Value))
 								} else {
-									set(calcErr(res.Error))
+									set(calcErr(res.Error, secret))
 								}
 								done = true
 							}
@@ -768,7 +824,7 @@ func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string
 				if res.OK {
 					set(numberValue(res.Value))
 				} else {
-					set(calcErr(res.Error))
+					set(calcErr(res.Error, secret))
 				}
 			}
 		}
@@ -819,7 +875,7 @@ func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string
 						}
 						set(String(fmt.Sprintf("ALIAS_ERR: circular alias detected: %s → %s", a, b)))
 					case found:
-						set(CloneValue(targetVal))
+						set(r.opts.shared.budgetedCopy(targetVal, r.depth))
 					default:
 						set(Null)
 					}
@@ -882,20 +938,27 @@ func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string
 	if mb&mkSplit != 0 {
 		if v, ok := get(); ok {
 			if s, ok := v.(StringValue); ok {
-				sep := ","
-				if d, ok := markerArg(markers, markerIndex(markers, "split"), 1); ok {
-					sep = delimiterFromKeyword(d)
-				}
-				var items []Value
-				for _, part := range strings.Split(s.V, sep) {
+				parts := strings.Split(s.V, splitSeparator(markers))
+				n := 0
+				for _, part := range parts {
 					if p := strings.TrimSpace(part); p != "" {
-						items = append(items, castPrimitive(p))
+						parts[n] = p
+						n++
 					}
 				}
-				if items == nil {
-					items = []Value{}
+				// safety: a text that was copied here is charged by its length,
+				// and each byte of `x,x,x` becomes a value many times its size:
+				// `k:ref:split big` on 10 000 lines took 2 GB. A text that
+				// stands in the document is not charged, as nothing repeats it.
+				if mb&(mkEnv|mkRef|mkAlias|mkSpam) != 0 && !r.opts.shared.charge(n*valueCost) {
+					set(String(limitErr))
+				} else {
+					items := make([]Value, n)
+					for i, p := range parts[:n] {
+						items[i] = castPrimitive(p)
+					}
+					set(Array(items))
 				}
-				set(Array(items))
 			}
 		}
 	}
@@ -908,11 +971,18 @@ func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string
 				if d, ok := markerArg(markers, markerIndex(markers, "join"), 1); ok {
 					sep = delimiterFromKeyword(d)
 				}
-				parts := make([]string, len(arr.V))
-				for i, x := range arr.V {
-					parts[i] = valueToString(x)
+				// safety: the separator is as long as the document likes and
+				// is written once per item.
+				separators := len(sep) * max(0, len(arr.V)-1)
+				if separators > len(arr.V) && !r.opts.shared.charge(separators) {
+					set(String(limitErr))
+				} else {
+					parts := make([]string, len(arr.V))
+					for i, x := range arr.V {
+						parts[i] = valueToString(x)
+					}
+					set(String(strings.Join(parts, sep)))
 				}
-				set(String(strings.Join(parts, sep)))
 			}
 		}
 	}
@@ -1031,7 +1101,15 @@ func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string
 			pattern = "%s"
 		}
 		if v, ok := get(); ok {
-			set(String(applyFormatPattern(pattern, v)))
+			formatted := applyFormatPattern(pattern, v)
+			// safety: a width of 4096 on a twenty-byte line is a 200-fold growth.
+			switch v.(type) {
+			case IntValue, FloatValue:
+				if !r.opts.shared.charge(len(formatted)) {
+					formatted = limitErr
+				}
+			}
+			set(String(formatted))
 		}
 	}
 
@@ -1043,7 +1121,17 @@ func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string
 				from, _ := markerArg(markers, idx, 1)
 				to, _ := markerArg(markers, idx, 2)
 				if from != "" {
-					set(String(strings.ReplaceAll(s.V, from, to)))
+					// safety: `:replace:a:<long>` on a run of `a` multiplies the
+					// two lengths; the growth is known before a byte is written.
+					grown := 0
+					if len(to) > len(from) {
+						grown = strings.Count(s.V, from) * (len(to) - len(from))
+					}
+					if grown > 0 && !r.opts.shared.charge(grown) {
+						set(String(limitErr))
+					} else {
+						set(String(strings.ReplaceAll(s.V, from, to)))
+					}
 				}
 			}
 		}
@@ -1156,13 +1244,7 @@ func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string
 		if r.opts.BasePath != "" {
 			lockPath = joinPath(r.opts.BasePath, ".synx.lock")
 		}
-		if locked, ok := readLockValue(lockPath, key); ok {
-			set(String(locked))
-		} else {
-			generated := r.generateOnce(genType)
-			writeLockValue(lockPath, key, generated)
-			set(String(generated))
-		}
+		set(String(r.onceValue(lockPath, key, genType)))
 	}
 
 	// ── :version:OP:REQUIRED ──
@@ -1189,7 +1271,11 @@ func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string
 					set(String(fmt.Sprintf("WATCH_ERR: max include depth (%d) exceeded", maxDepth)))
 					return
 				}
-				full, errText := jailPath(r.basePath(), filePath.V)
+				shown := filePath.V
+				if secret {
+					shown = secretMask
+				}
+				full, errText := jailPathShown(r.basePath(), filePath.V, shown)
 				if errText != "" {
 					set(String("WATCH_ERR: " + errText))
 					return
@@ -1199,7 +1285,7 @@ func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string
 					return
 				}
 				keyPath, hasKeyPath := markerArg(markers, markerIndex(markers, "watch"), 1)
-				content, errText := r.readBudgeted(full, filePath.V)
+				content, errText := r.readBudgeted(full, shown)
 				if errText != "" {
 					set(String("WATCH_ERR: " + errText))
 				} else if hasKeyPath {
@@ -1234,7 +1320,11 @@ func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string
 			label = key
 		}
 		if v, ok := get(); ok {
-			set(String(label + " (SYNX):\n```synx\n" + stringifyPrompt(v, 0) + "```"))
+			block := label + " (SYNX):\n```synx\n" + stringifyPrompt(v, 0) + "```"
+			if !r.opts.shared.charge(len(block)) {
+				block = limitErr
+			}
+			set(String(block))
 		}
 	}
 
@@ -1248,6 +1338,11 @@ func (r *resolver) applyMarkers(obj *Object, key string, meta *Meta, path string
 				cur, ok := get()
 				if !ok {
 					cur = Null
+				}
+				if secret {
+					// safety: a custom marker sees the mask, not the secret — a
+					// key of a `:secret` group is masked only with the group.
+					cur = maskSecretValue(CloneValue(cur))
 				}
 				out := fn(key, meta.Args, cur)
 				if out == nil {
@@ -1301,6 +1396,22 @@ func (r *resolver) substituteCalcVars(expr string, local *Object, selfKey string
 		return 0, false
 	}
 
+	// perf: every special key is looked at for every expression below, which
+	// 4 000 keys like `a-1` next to 4 000 `:calc` lines made seconds of. When
+	// the expression has fewer places for a key than there are keys, it is the
+	// places that are looked at.
+	localSpecial := r.specialKeysOf(local)
+	var outer *Object
+	var outerSpecial specialKeys
+	if !localIsRoot && root != nil {
+		outer, outerSpecial = root, r.specialKeysOf(root)
+	}
+	keys := localSpecial.count + outerSpecial.count
+	lengths := min(max(len(localSpecial.lengths), len(outerSpecial.lengths)), len(expr))
+	if keys > 64 && len(expr)*(lengths+1)*min(len(expr)/2+1, 16) < keys {
+		return substituteByPlace(expr, local, selfKey, localSpecial, outer, outerSpecial)
+	}
+
 	special := false
 	if root != nil {
 		for _, k := range r.rootSpecial {
@@ -1331,6 +1442,11 @@ func (r *resolver) substituteCalcVars(expr string, local *Object, selfKey string
 		for _, m := range maps {
 			for _, p := range m.pairs {
 				if m == local && p.Key == selfKey {
+					continue
+				}
+				// perf: a key that does not stand in the expression leaves
+				// it as it is, and building it anew for each was quadratic.
+				if !strings.Contains(resolved, p.Key) {
 					continue
 				}
 				if n, ok := valueAsNumber(p.Value); ok {
@@ -1376,6 +1492,100 @@ func (r *resolver) substituteCalcVars(expr string, local *Object, selfKey string
 		}
 	}
 	return out.String(), true
+}
+
+// specialKeys is how many special keys an object has and the lengths they
+// come in, ascending.
+type specialKeys struct {
+	count   int
+	lengths []int
+}
+
+func (r *resolver) specialKeysOf(o *Object) specialKeys {
+	if k, ok := r.special[o]; ok {
+		return k
+	}
+	var k specialKeys
+	for _, p := range o.pairs {
+		if isCalcSpecialKey(p.Key) {
+			k.count++
+			k.lengths = append(k.lengths, len(p.Key))
+		}
+	}
+	slices.Sort(k.lengths)
+	k.lengths = slices.Compact(k.lengths)
+	if r.special == nil {
+		r.special = map[*Object]specialKeys{}
+	}
+	r.special[o] = k
+	return k
+}
+
+// substituteByPlace is the sequential replacement of substituteCalcVars, by
+// what stands in the expression: of the keys found in it as whole words, the
+// first in document order is replaced, then the first after that one, and so
+// on.
+func substituteByPlace(expr string, local *Object, selfKey string, localSpecial specialKeys, outer *Object, outerSpecial specialKeys) (string, bool) {
+	resolved := expr
+	for _, m := range []struct {
+		o       *Object
+		special specialKeys
+	}{{local, localSpecial}, {outer, outerSpecial}} {
+		if m.o == nil {
+			continue
+		}
+		for from := 0; ; {
+			at, n, ok := firstKeyIn(resolved, m.o, m.special, from, m.o == local, selfKey)
+			if !ok {
+				break
+			}
+			resolved = replaceWord(resolved, m.o.pairs[at].Key, formatNumber(n))
+			if len(resolved) > maxCalcResolvedLen {
+				return "", false
+			}
+			from = at + 1
+		}
+	}
+	return resolved, true
+}
+
+// firstKeyIn is the first key of `o`, at `from` or later, that holds a number
+// and stands in `text` as a whole word.
+func firstKeyIn(text string, o *Object, special specialKeys, from int, isLocal bool, selfKey string) (int, float64, bool) {
+	best, number, found := 0, 0.0, false
+	consider := func(word string) {
+		at := o.find(word)
+		if at < from || (found && best <= at) || (isLocal && word == selfKey) {
+			return
+		}
+		if n, ok := valueAsNumber(o.pairs[at].Value); ok {
+			best, number, found = at, n, true
+		}
+	}
+	boundary := func(i int) bool { return i >= len(text) || utf8.RuneStart(text[i]) }
+	for start := 0; start < len(text); start++ {
+		if !boundary(start) || (start > 0 && isWordByte(text[start-1])) {
+			continue
+		}
+		// An ordinary key is a run of word characters, whole.
+		run := 0
+		for start+run < len(text) && isWordByte(text[start+run]) {
+			run++
+		}
+		if run > 0 {
+			consider(text[start : start+run])
+		}
+		for _, n := range special.lengths {
+			end := start + n
+			if end > len(text) {
+				break
+			}
+			if end != start+run && boundary(end) && (end == len(text) || !isWordByte(text[end])) {
+				consider(text[start:end])
+			}
+		}
+	}
+	return best, number, found
 }
 
 // substituteCalcPaths replaces dot-path references (`stats.base_hp`) with
@@ -1538,19 +1748,23 @@ func isAlphanumeric(c rune) bool {
 
 // resolveInterpolation expands `{key}`, `{a.b}`, `{key:alias}` and
 // `{key:include}` in a string value.
-func (r *resolver) resolveInterpolation(tpl string, local *Object) string {
+// resolveInterpolation is the text of `tpl` with its `{…}` filled in; false
+// when a value would take the result past `limit`.
+func (r *resolver) resolveInterpolation(tpl string, local *Object, limit int) (string, bool) {
 	var out strings.Builder
 	if len(tpl) < maxEngineScratch {
 		out.Grow(len(tpl))
 	}
+	over := false
 	writeValue := func(v Value) {
 		s := valueToString(v)
 		if room := maxEngineScratch - out.Len(); room > 0 {
-			take := len(s)
-			if take > room {
-				take = room
+			end := floorCharBoundary(s, min(len(s), room))
+			if out.Len()+end > limit {
+				over = true
+				return
 			}
-			out.WriteString(s[:floorCharBoundary(s, take)])
+			out.WriteString(s[:end])
 		}
 	}
 	writeLiteral := func(inner string) {
@@ -1567,7 +1781,7 @@ func (r *resolver) resolveInterpolation(tpl string, local *Object) string {
 		}
 	}
 	i := 0
-	for i < len(tpl) {
+	for i < len(tpl) && !over {
 		if out.Len() >= maxEngineScratch {
 			break
 		}
@@ -1615,7 +1829,10 @@ func (r *resolver) resolveInterpolation(tpl string, local *Object) string {
 		}
 		i += size
 	}
-	return out.String()
+	if over {
+		return "", false
+	}
+	return out.String(), true
 }
 
 // ─── inheritance and secrets ────────────────────────────────────────────────
@@ -1625,7 +1842,7 @@ func (r *resolver) resolveInterpolation(tpl string, local *Object) string {
 // declarations of the object its value came from; inherited nested subtrees
 // are copies carrying their own declarations; a list or scalar child is left
 // as written.
-func applyInheritance(rootV Value, md *MetadataTree) {
+func applyInheritance(rootV Value, md *MetadataTree, shared *resolveShared) {
 	rootMeta := md.Get("")
 	if rootMeta == nil {
 		return
@@ -1653,6 +1870,21 @@ func applyInheritance(rootV Value, md *MetadataTree) {
 	if !ok {
 		return
 	}
+	// Root groups marked `:secret`: what is inherited from them stays secret.
+	secretGroups := map[string]bool{}
+	for _, key := range rootMeta.keys {
+		if rootMeta.items[key].isSecret() {
+			secretGroups[key] = true
+		}
+	}
+	// perf: the declarations nested under each `object.field`, found once;
+	// every inherited field used to walk the whole metadata table for them.
+	nestedIndex := map[string][]string{}
+	for _, path := range md.paths {
+		if head, ok := twoSegmentHead(path); ok {
+			nestedIndex[head] = append(nestedIndex[head], path)
+		}
+	}
 	for _, in := range inherits {
 		cv, ok := root.V.Get(in.child)
 		if !ok {
@@ -1664,6 +1896,8 @@ func applyInheritance(rootV Value, md *MetadataTree) {
 		}
 		merged := NewObjectMap()
 		source := map[string]string{} // field → parent it came from; absent = the child
+		withinBudget := true
+	parents:
 		for _, pn := range in.parents {
 			pv, ok := root.V.Get(pn)
 			if !ok {
@@ -1674,9 +1908,24 @@ func applyInheritance(rootV Value, md *MetadataTree) {
 				continue
 			}
 			for _, p := range parent.V.pairs {
+				// Every inherited field is a copy, charged to the budget.
+				cost, _, fits := valueCostWithin(p.Value, shared.room())
+				if fits {
+					fits = shared.charge(cost + len(p.Key))
+				} else {
+					shared.spend()
+				}
+				if !fits {
+					withinBudget = false
+					break parents
+				}
 				merged.Set(p.Key, CloneValue(p.Value))
 				source[p.Key] = pn
 			}
+		}
+		if !withinBudget {
+			root.V.Set(in.child, String(limitErr))
+			continue
 		}
 		for _, p := range child.V.pairs {
 			merged.Set(p.Key, p.Value)
@@ -1697,24 +1946,60 @@ func applyInheritance(rootV Value, md *MetadataTree) {
 			if inherited {
 				from = parentName
 			}
+			// safety: declarations are copied as well, outside no budget.
 			if mm := md.Get(keySegment(from)); mm != nil {
 				if m, ok := mm.items[k]; ok {
+					if inherited && !shared.charge(metaCost(k, m)+splitCost(p.Value, m)) {
+						withinBudget = false
+						break
+					}
 					top.Set(k, *m)
 				}
 			}
-			if inherited {
-				prefix := keySegment(parentName) + "." + keySegment(k)
-				for _, path := range md.paths {
-					if !strings.HasPrefix(path, prefix) {
-						continue
+			if !inherited {
+				continue
+			}
+			// safety: a copy of a field of a `:secret` group is that field. The
+			// copies were taken before the group was masked and carried no
+			// mark of their own, so the child printed all the parent hid.
+			if secretGroups[parentName] {
+				declared := Meta{}
+				if m, ok := top.items[k]; ok {
+					declared = *m
+				}
+				if !declared.isSecret() {
+					if !shared.charge(2*valueCost + len(k)) {
+						withinBudget = false
+						break
 					}
-					rest := path[len(prefix):]
-					if rest != "" && rest[0] != '.' {
-						continue
-					}
-					nested = append(nested, nestedMeta{childSeg + "." + keySegment(k) + rest, md.levels[path].Clone()})
+					declared.Markers = append([]string{"secret"}, declared.Markers...)
+					top.Set(k, declared)
 				}
 			}
+			prefix := keySegment(parentName) + "." + keySegment(k)
+			for _, path := range nestedIndex[prefix] {
+				mm, ok := md.levels[path]
+				if !ok {
+					continue
+				}
+				split := 0
+				if group := objectAt(p.Value, strings.TrimPrefix(path[len(prefix):], ".")); group != nil {
+					for _, key := range mm.keys {
+						if v, ok := group.Get(key); ok {
+							split += splitCost(v, mm.items[key])
+						}
+					}
+				}
+				if !shared.charge(metaMapCost(mm) + len(path) + split) {
+					withinBudget = false
+					break
+				}
+				nested = append(nested, nestedMeta{childSeg + "." + keySegment(k) + path[len(prefix):], mm.Clone()})
+			}
+		}
+		if !withinBudget {
+			root.V.Set(in.child, String(limitErr))
+			continue
 		}
 		root.V.Set(in.child, Object_(merged))
 		if top.Len() == 0 {
@@ -1723,9 +2008,31 @@ func applyInheritance(rootV Value, md *MetadataTree) {
 			md.Set(childSeg, top)
 		}
 		for _, n := range nested {
+			// A later child may inherit from this one: its copies are indexed too.
+			if _, seen := md.levels[n.path]; !seen {
+				if head, ok := twoSegmentHead(n.path); ok {
+					nestedIndex[head] = append(nestedIndex[head], n.path)
+				}
+			}
 			md.Set(n.path, n.mm)
 		}
 	}
+}
+
+// twoSegmentHead is the `object.field` a nested metadata path starts with.
+func twoSegmentHead(path string) (string, bool) {
+	dots := 0
+	for i := 0; i < len(path); i++ {
+		switch path[i] {
+		case '\\':
+			i++
+		case '.':
+			if dots++; dots == 2 {
+				return path[:i], true
+			}
+		}
+	}
+	return path, dots == 1
 }
 
 // maskSecretLiterals is the `:secret` pre-pass: every value under `:secret` is
@@ -1747,7 +2054,7 @@ func (r *resolver) maskSecretLiterals(v Value) {
 	if mm := r.meta.levels[string(r.path)]; mm != nil {
 		for _, key := range mm.keys {
 			meta := mm.items[key]
-			if !hasMarker(meta.Markers, "secret") {
+			if !meta.isSecret() {
 				continue
 			}
 			i := obj.V.find(key)
@@ -1789,13 +2096,108 @@ func (r *resolver) maskSecretSubtree(child Value) {
 	case ArrayValue:
 		listLen := len(r.path)
 		for idx, item := range x.V {
-			if o, ok := item.(ObjectValue); ok {
+			switch o := item.(type) {
+			case ObjectValue:
 				r.pushItem(idx)
 				r.maskSecretLiterals(o)
+				r.path = r.path[:listLen]
+			case StringValue:
+				// `- token:secret hunter2` with nothing under it is a text
+				// and has no turn of its own: it stays masked.
+				r.pushItem(idx)
+				if mm := r.meta.levels[string(r.path)]; mm != nil && mm.hasSecret() {
+					x.V[idx] = maskSecretValue(o)
+				}
 				r.path = r.path[:listLen]
 			}
 		}
 	}
+}
+
+// spreadItemSecrets hides what an item `- db:secret` holds.
+//
+// safety: every line under the dash belongs to the item, so there `db` is an
+// empty group and `pass`, written as if it were in it, was printed. Each other
+// key of such an item is given the marker, first in its chain.
+func (r *resolver) spreadItemSecrets() {
+	for _, path := range r.meta.paths {
+		mm := r.meta.levels[path]
+		if !strings.Contains(path, ".#") || !mm.hasOnlySecret() {
+			continue
+		}
+		item := objectAt(r.rootValue, path)
+		if item == nil || item.Len() == 0 {
+			continue
+		}
+		head, ok := mm.items[item.pairs[0].Key]
+		if !ok || !head.isOnlySecret() || !hasNoValue(item.pairs[0].Value, head) {
+			continue
+		}
+		for _, p := range item.pairs[1:] {
+			declared := Meta{}
+			if m, ok := mm.items[p.Key]; ok {
+				declared = *m
+			}
+			if !declared.isSecret() {
+				declared.Markers = append([]string{"secret"}, declared.Markers...)
+				mm.Set(p.Key, declared)
+			}
+		}
+	}
+}
+
+// hasNoValue: a head without a value is an empty group, or with a type what
+// that type makes of an empty text: `- db(object):secret` is "".
+func hasNoValue(v Value, m *Meta) bool {
+	switch x := v.(type) {
+	case ObjectValue:
+		return x.V == nil || x.V.Len() == 0
+	case StringValue:
+		return x.V == ""
+	}
+	// why: a random type makes no fixed value of an empty text.
+	if !m.hasTypeHint() || strings.HasPrefix(m.TypeHint, "random") {
+		return false
+	}
+	switch x := castTyped("", m.TypeHint).(type) {
+	case IntValue:
+		n, ok := v.(IntValue)
+		return ok && n.V == x.V
+	case FloatValue:
+		f, ok := v.(FloatValue)
+		return ok && f.V == x.V
+	case BoolValue:
+		b, ok := v.(BoolValue)
+		return ok && b.V == x.V
+	}
+	return false
+}
+
+// objectAt is the object a metadata path names, or nil when the document has
+// none there.
+func objectAt(root Value, path string) *Object {
+	cur := root
+	for _, seg := range MetaPathSegments(path) {
+		switch x := cur.(type) {
+		case ObjectValue:
+			v, ok := x.V.Get(seg)
+			if !ok {
+				return nil
+			}
+			cur = v
+		case ArrayValue:
+			digits, ok := strings.CutPrefix(seg, "#")
+			i, err := strconv.Atoi(digits)
+			if !ok || err != nil || i < 0 || i >= len(x.V) {
+				return nil
+			}
+			cur = x.V[i]
+		default:
+			return nil
+		}
+	}
+	o, _ := AsObject(cur)
+	return o
 }
 
 // isEngineError: `s` is an error the engine left in place of a value.

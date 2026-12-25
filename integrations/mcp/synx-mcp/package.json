@@ -10,7 +10,17 @@
     "start": "node src/index.js",
     "test": "node --test"
   },
-  "keywords": ["mcp", "synx", "claude", "modelcontextprotocol"],
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "mcp",
+    "synx",
+    "claude",
+    "modelcontextprotocol"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -21,6 +31,6 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
-    "zod": "^3.24.0"
+    "zod": "^4.6.7"
   }
 }

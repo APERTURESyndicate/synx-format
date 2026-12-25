@@ -37,6 +37,23 @@ class SynxMeta {
 
   bool hasMarker(String name) => markers.contains(name);
 
+  /// Whether a marker of a chain is `:secret`.
+  ///
+  /// safety: a chain runs to the first space, so in `key:secret[required] v`
+  /// the marker is `secret[required]`, unknown by name, and the value was
+  /// printed.
+  static bool namesSecret(String marker) =>
+      marker == 'secret' || marker.startsWith('secret[') || marker.startsWith('secret(');
+
+  /// Whether the key asks for its value to be hidden.
+  bool get isSecret => markers.any(namesSecret);
+
+  /// `:secret` and nothing else, a misplaced `[…]` aside: the chain gives the
+  /// key no value of its own.
+  // why: the segments after `secret[enum` are pieces of the brackets.
+  bool get isOnlySecret =>
+      markers.isNotEmpty && namesSecret(markers.first) && (markers.length == 1 || markers.first != 'secret');
+
   /// Index of marker `name` in the chain, or -1.
   int markerIndex(String name) {
     for (var i = 0; i < markers.length; i++) {

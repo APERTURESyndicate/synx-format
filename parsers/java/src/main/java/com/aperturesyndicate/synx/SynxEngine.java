@@ -9,16 +9,18 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.regex.Pattern;
-import java.util.regex.PatternSyntaxException;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * SYNX {@code !active} engine — a port of {@code crates/synx-core/src/engine.rs} (SYNX 3.8.0).
@@ -51,9 +53,19 @@ public final class SynxEngine {
             if (state.open.isEmpty()) {
                 state.reads = 0;
                 state.readBytes = 0;
+                state.budget.reset();
             }
         }
-        new Resolver(result, opts).run();
+        IncludeState state = INCLUDE_STATE.get();
+        state.resolving++;
+        try {
+            new Resolver(result, opts).run();
+        } finally {
+            if (--state.resolving == 0) {
+                state.locks.values().forEach(SynxLock::close);
+                state.locks.clear();
+            }
+        }
     }
 
     /** Most included documents one top-level resolve may read and resolve. */
@@ -73,6 +85,11 @@ public final class SynxEngine {
         final ArrayList<Path> open = new ArrayList<>();
         int reads;
         long readBytes;
+        final SynxBudget budget = new SynxBudget();
+        /** The lock files {@code :once} has touched, open until the resolve ends. */
+        final Map<Path, SynxLock> locks = new HashMap<>();
+        /** {@code resolve} calls in progress on this thread. */
+        int resolving;
     }
 
     /** A file the document may not read; the message is the text the document gets. */
@@ -196,6 +213,7 @@ public final class SynxEngine {
         for (String m : markers) {
             Integer b = MARKER_BITS.get(m);
             if (b != null) bits |= b;
+            else if (SynxMeta.namesSecret(m)) bits |= MK_SECRET;
         }
         return bits;
     }
@@ -214,9 +232,16 @@ public final class SynxEngine {
         final SynxValue rootValue;
         final SynxObject root;
         final Map<String, SynxValue> includes = new LinkedHashMap<>();
-        final List<String> rootSpecial = new ArrayList<>();
+        /** perf: the key names of an object, gathered on its first {@code :calc}. */
+        final Map<SynxObject, CalcKeys> calcKeys = new IdentityHashMap<>();
         final StringBuilder path = new StringBuilder();
         final Random rng;
+        /** The expansion budget of the whole top-level resolve. */
+        final SynxBudget budget = INCLUDE_STATE.get().budget;
+        /** How deep the object whose key is being resolved sits. */
+        int depth;
+        /** Does that object lie in a group under {@code :secret}? */
+        boolean inSecret;
         /**
          * What the {@code :include} pre-pass resolved for a root key. Kept apart from the
          * {@code {key:alias}} map, so {@code {x:include}} still sees exactly the includes the
@@ -266,9 +291,10 @@ public final class SynxEngine {
                         Jail jail = jailPath(basePath(), p.value());
                         if (jail.error != null || checkFileSize(jail.path) != null) continue;
                         if (jail.path != null && includeEnter(jail.path, p.value()) != null) continue;
+                        boolean secret = opts.inSecret || m.isSecret();
                         SynxValue included;
                         try {
-                            included = parseIncluded(readBudgeted(jail.path, p.value()), jail.path);
+                            included = parseIncluded(readBudgeted(jail.path, p.value()), jail.path, secret);
                         } catch (ReadRefused e) {
                             continue;
                         } finally {
@@ -280,7 +306,7 @@ public final class SynxEngine {
                         // safety: the tree is also what `{leaf:key}` reads. Under `:secret`
                         // that scope gets the masked tree, or `x {password:db}` printed what
                         // `db:secret:include` hid.
-                        includes.putIfAbsent(key, m.hasMarker("secret")
+                        includes.putIfAbsent(key, secret
                             ? maskSecretValue(SynxObject.deepCopy(included)) : included);
                     }
                 }
@@ -302,24 +328,25 @@ public final class SynxEngine {
             }
 
             // Every value under `:secret` is masked before anything can read it.
+            spreadItemSecrets();
             path.setLength(0);
             maskSecretLiterals(rootValue);
 
             if (root != null) {
-                for (String k : root.keys()) if (isCalcSpecialKey(k)) rootSpecial.add(k);
                 path.setLength(0);
-                resolveObject(root, 0);
+                resolveObject(root, 0, opts.inSecret);
             }
 
             validateFields(rootValue, cons, types);
             result.uses = new ArrayList<>();
         }
 
-        SynxValue parseIncluded(String text, Path full) {
+        SynxValue parseIncluded(String text, Path full, boolean secret) {
             SynxParseResult included = SynxParser.parse(text);
             if (included.mode == SynxMode.ACTIVE) {
                 SynxOptions child = copyOptions(opts);
                 child.includeDepth = opts.includeDepth + 1;
+                child.inSecret = secret;
                 Path parent = full.getParent();
                 child.basePath = parent == null ? "" : parent.toString();
                 SynxEngine.resolve(included, child);
@@ -336,9 +363,9 @@ public final class SynxEngine {
 
         // ─── the walk ───────────────────────────────────────────────────────
 
-        void resolveObject(SynxObject obj, int depth) {
+        void resolveObject(SynxObject obj, int depth, boolean inGroup) {
             if (depth >= MAX_RESOLVE_DEPTH) {
-                for (String k : obj.keys()) obj.set(k, SynxValue.ofString("NESTING_ERR: maximum object nesting depth exceeded"));
+                for (String k : obj.keys()) obj.set(k, SynxValue.ofString(SynxBudget.NESTING_ERR));
                 return;
             }
             Map<String, SynxMeta> mm = meta.get(path.toString());
@@ -348,6 +375,7 @@ public final class SynxEngine {
             List<String> keys = obj.keys();
             for (String key : keys) {
                 SynxValue original = originals == null ? null : originals.remove(key);
+                boolean childInSecret = inGroup || original != null;
                 if (original != null) {
                     obj.set(key, original);
                     if (original instanceof SynxValue.Obj || original instanceof SynxValue.Arr) {
@@ -360,7 +388,7 @@ public final class SynxEngine {
                 SynxValue child = obj.get(key);
                 if (child instanceof SynxValue.Obj o) {
                     pushKey(key);
-                    resolveObject(o.map(), depth + 1);
+                    resolveObject(o.map(), depth + 1, childInSecret);
                     path.setLength(baseLen);
                 } else if (child instanceof SynxValue.Arr a) {
                     pushKey(key);
@@ -369,7 +397,7 @@ public final class SynxEngine {
                     for (int idx = 0; idx < items.size(); idx++) {
                         if (items.get(idx) instanceof SynxValue.Obj io) {
                             pushItem(idx);
-                            resolveObject(io.map(), depth + 1);
+                            resolveObject(io.map(), depth + 1, childInSecret);
                             path.setLength(listLen);
                         }
                     }
@@ -377,13 +405,26 @@ public final class SynxEngine {
                 }
                 if (mm == null) continue;
                 SynxMeta m = mm.get(key);
-                if (m != null) applyMarkers(obj, key, m, path.toString());
+                if (m != null) {
+                    this.depth = depth;
+                    this.inSecret = inGroup;
+                    applyMarkers(obj, key, m, path.toString());
+                }
             }
             // Then `{…}` interpolation on every string value of this object.
             for (String key : obj.keys()) {
                 if (obj.get(key) instanceof SynxValue.Str s && s.value().indexOf('{') >= 0) {
-                    String out = resolveInterpolation(s.value(), obj);
-                    if (!out.equals(s.value())) obj.set(key, SynxValue.ofString(out));
+                    // safety: the text may grow by what is left of the budget and no
+                    // further; one 4 MiB value named from 600 keys was 2.4 GiB.
+                    long size = SynxBudget.textBytes(s.value());
+                    String out = resolveInterpolation(s.value(), obj, size + budget.room());
+                    if (out == null) {
+                        budget.spend();
+                        obj.set(key, SynxValue.ofString(SynxBudget.LIMIT_ERR));
+                    } else if (!out.equals(s.value())) {
+                        budget.charge(Math.max(0, SynxBudget.textBytes(out) - size));
+                        obj.set(key, SynxValue.ofString(out));
+                    }
                 }
             }
         }
@@ -402,6 +443,10 @@ public final class SynxEngine {
         void applyMarkers(SynxObject obj, String key, SynxMeta m, String metaPath) {
             List<String> markers = m.markers;
             int mb = markerBits(markers);
+            // safety: an engine error stays readable under `:secret`, so it must not quote
+            // what it failed on. Asked of the key's own chain alone, a key inside a
+            // `:secret` group quoted it.
+            boolean secret = inSecret || (mb & MK_SECRET) != 0;
 
             // :spam:MAX[:WINDOW_SEC] target
             if ((mb & MK_SPAM) != 0) {
@@ -418,7 +463,8 @@ public final class SynxEngine {
                 SynxValue cur = obj.get(key);
                 String target = cur == null ? key : valueToString(cur);
                 if (!allowSpamAccess(key + "::" + target, max, win)) {
-                    obj.set(key, SynxValue.ofString("SPAM_ERR: '" + target + "' exceeded "
+                    String shown = secret ? "[SECRET]" : target;
+                    obj.set(key, SynxValue.ofString("SPAM_ERR: '" + shown + "' exceeded "
                         + Long.toUnsignedString(max) + " calls per " + Long.toUnsignedString(win) + "s"));
                     return;
                 }
@@ -427,7 +473,7 @@ public final class SynxEngine {
                     String t = valueToString(cur);
                     SynxValue res = deepGet(rootValue, t);
                     if (res == null) res = obj.get(t);
-                    if (res != null) obj.set(key, SynxObject.deepCopy(res));
+                    if (res != null) obj.set(key, budget.copy(res, depth));
                 }
             }
 
@@ -445,11 +491,12 @@ public final class SynxEngine {
                         PreInclude pre = preIncludes.get(key);
                         if (pre != null && pre.path().equals(fp.value())) {
                             SynxValue copy = SynxObject.deepCopy(pre.root());
-                            obj.set(key, isSecret ? maskSecretValue(copy) : copy);
+                            obj.set(key, SynxBudget.placed(copy, depth, isSecret));
                             return;
                         }
                     }
-                    Jail jail = jailPath(basePath(), fp.value());
+                    String shown = secret ? "[SECRET]" : fp.value();
+                    Jail jail = jailPath(basePath(), fp.value(), shown);
                     if (jail.error != null) {
                         obj.set(key, SynxValue.ofString("INCLUDE_ERR: " + jail.error));
                         return;
@@ -459,20 +506,24 @@ public final class SynxEngine {
                         obj.set(key, SynxValue.ofString("INCLUDE_ERR: " + sizeErr));
                         return;
                     }
-                    String openErr = jail.path == null ? null : includeEnter(jail.path, fp.value());
+                    String openErr = jail.path == null ? null : includeEnter(jail.path, shown);
                     if (openErr != null) {
                         obj.set(key, SynxValue.ofString("INCLUDE_ERR: " + openErr));
                         return;
                     }
                     try {
-                        SynxValue included = parseIncluded(readBudgeted(jail.path, fp.value()), jail.path);
-                        obj.set(key, isSecret ? maskSecretValue(included) : included);
+                        SynxValue included = parseIncluded(readBudgeted(jail.path, shown), jail.path, secret);
+                        obj.set(key, SynxBudget.placed(included, depth, isSecret));
                     } catch (ReadRefused e) {
                         obj.set(key, SynxValue.ofString("INCLUDE_ERR: " + e.getMessage()));
                     } finally {
                         if (jail.path != null) includeLeave();
                     }
                 }
+                // safety: the chain ends here, so `:secret` is applied here; a value that
+                // was not a path (`k:secret:include 5`) stayed in the clear.
+                SynxValue last = obj.get(key);
+                if (last != null && (mb & MK_SECRET) != 0) obj.set(key, maskSecretValue(last));
                 return;
             }
 
@@ -483,7 +534,10 @@ public final class SynxEngine {
                     boolean forceString = wantsString(m);
                     int di = markers.indexOf("default");
                     if (envVal != null && !envVal.isEmpty()) {
-                        obj.set(key, castEngineText(envVal, forceString));
+                        // safety: a copy like any other. 100 000 keys that read one variable
+                        // of 8 KB made 780 MB out of a document of 1.2 MB.
+                        obj.set(key, budget.charge(SynxBudget.textBytes(envVal))
+                            ? castEngineText(envVal, forceString) : SynxValue.ofString(SynxBudget.LIMIT_ERR));
                     } else if (di >= 0 && markers.size() > di + 1) {
                         obj.set(key, castEngineText(String.join(":", markers.subList(di + 1, markers.size())), forceString));
                     } else {
@@ -520,7 +574,7 @@ public final class SynxEngine {
                 if (obj.get(key) instanceof SynxValue.Str target) {
                     SynxValue resolved = deepGet(rootValue, target.value());
                     if (resolved == null) resolved = obj.get(target.value());
-                    resolved = resolved == null ? SynxValue.ofNull() : SynxObject.deepCopy(resolved);
+                    resolved = resolved == null ? SynxValue.ofNull() : budget.copy(resolved, depth);
                     boolean done = false;
                     if ((mb & MK_CALC) != 0) {
                         Double n = valueAsNumber(resolved);
@@ -529,7 +583,7 @@ public final class SynxEngine {
                             int first = calcExpr.isEmpty() ? ' ' : calcExpr.codePointAt(0);
                             if ("+-*/%".indexOf(first) >= 0) {
                                 SynxCalc.Result res = SynxCalc.evaluate(SynxNumbers.formatNumber(n) + " " + calcExpr);
-                                obj.set(key, res.ok ? SynxNumbers.numberValue(res.value) : SynxValue.ofString("CALC_ERR: " + res.error));
+                                obj.set(key, res.ok ? SynxNumbers.numberValue(res.value) : SynxValue.ofString(calcError(res.error, secret)));
                                 done = true;
                             }
                         }
@@ -588,7 +642,7 @@ public final class SynxEngine {
                         return;
                     }
                     SynxCalc.Result res = SynxCalc.evaluate(resolved);
-                    obj.set(key, res.ok ? SynxNumbers.numberValue(res.value) : SynxValue.ofString("CALC_ERR: " + res.error));
+                    obj.set(key, res.ok ? SynxNumbers.numberValue(res.value) : SynxValue.ofString(calcError(res.error, secret)));
                 }
             }
 
@@ -621,7 +675,7 @@ public final class SynxEngine {
                             if (SynxParser.compareCodePoints(b, a) < 0) { String x = a; a = b; b = x; }
                             obj.set(key, SynxValue.ofString("ALIAS_ERR: circular alias detected: " + a + " → " + b));
                         } else {
-                            obj.set(key, targetVal == null ? SynxValue.ofNull() : SynxObject.deepCopy(targetVal));
+                            obj.set(key, targetVal == null ? SynxValue.ofNull() : budget.copy(targetVal, depth));
                         }
                     }
                 }
@@ -666,14 +720,18 @@ public final class SynxEngine {
             // :split[:DELIM]
             if ((mb & MK_SPLIT) != 0) {
                 if (obj.get(key) instanceof SynxValue.Str s) {
-                    String d = markerArg(markers, "split", 1);
-                    String sep = d == null ? "," : delimiterFromKeyword(d);
-                    List<SynxValue> items = new ArrayList<>();
-                    for (String part : splitLiteral(s.value(), sep)) {
-                        String p = SynxParser.trim(part);
-                        if (!p.isEmpty()) items.add(castPrimitive(p));
+                    List<String> parts = splitParts(s.value(), splitSeparator(markers));
+                    // safety: a text that was copied here is charged by its length, and each
+                    // byte of `x,x,x` becomes a value many times its size. A text that stands
+                    // in the document is not charged, as nothing repeats it.
+                    if ((mb & (MK_ENV | MK_REF | MK_ALIAS | MK_SPAM)) != 0
+                            && !budget.charge((long) parts.size() * SynxBudget.VALUE_COST)) {
+                        obj.set(key, SynxValue.ofString(SynxBudget.LIMIT_ERR));
+                    } else {
+                        List<SynxValue> items = new ArrayList<>(parts.size());
+                        for (String p : parts) items.add(castPrimitive(p));
+                        obj.set(key, SynxValue.ofArray(items));
                     }
-                    obj.set(key, SynxValue.ofArray(items));
                 }
             }
 
@@ -682,13 +740,20 @@ public final class SynxEngine {
                 if (obj.get(key) instanceof SynxValue.Arr arr) {
                     String d = markerArg(markers, "join", 1);
                     String sep = d == null ? "," : delimiterFromKeyword(d);
-                    StringBuilder sb = new StringBuilder();
                     List<SynxValue> items = arr.values();
-                    for (int i = 0; i < items.size(); i++) {
-                        if (i > 0) sb.append(sep);
-                        sb.append(valueToString(items.get(i)));
+                    // safety: the separator is as long as the document likes and is
+                    // written once per item.
+                    long separators = SynxBudget.textBytes(sep) * Math.max(0, items.size() - 1);
+                    if (separators > items.size() && !budget.charge(separators)) {
+                        obj.set(key, SynxValue.ofString(SynxBudget.LIMIT_ERR));
+                    } else {
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 0; i < items.size(); i++) {
+                            if (i > 0) sb.append(sep);
+                            sb.append(valueToString(items.get(i)));
+                        }
+                        obj.set(key, SynxValue.ofString(sb.toString()));
                     }
-                    obj.set(key, SynxValue.ofString(sb.toString()));
                 }
             }
 
@@ -775,7 +840,15 @@ public final class SynxEngine {
                 String pattern = markerArg(markers, "format", 1);
                 if (pattern == null) pattern = "%s";
                 SynxValue v = obj.get(key);
-                if (v != null) obj.set(key, SynxValue.ofString(applyFormatPattern(pattern, v)));
+                if (v != null) {
+                    String formatted = applyFormatPattern(pattern, v);
+                    // safety: a width of 4096 on a twenty-byte line is a 200-fold growth.
+                    if ((v instanceof SynxValue.Int || v instanceof SynxValue.Float)
+                            && !budget.charge(SynxBudget.textBytes(formatted))) {
+                        formatted = SynxBudget.LIMIT_ERR;
+                    }
+                    obj.set(key, SynxValue.ofString(formatted));
+                }
             }
 
             // :replace:FROM:TO
@@ -784,7 +857,13 @@ public final class SynxEngine {
                     String from = markerArg(markers, "replace", 1);
                     String to = markerArg(markers, "replace", 2);
                     if (from != null && !from.isEmpty()) {
-                        obj.set(key, SynxValue.ofString(s.value().replace(from, to == null ? "" : to)));
+                        String into = to == null ? "" : to;
+                        // safety: `:replace:a:<long>` on a run of `a` multiplies the two
+                        // lengths; the growth is known before a byte is written.
+                        long longer = SynxBudget.textBytes(into) - SynxBudget.textBytes(from);
+                        long grown = longer > 0 ? countOf(s.value(), from) * longer : 0;
+                        obj.set(key, SynxValue.ofString(grown > 0 && !budget.charge(grown)
+                            ? SynxBudget.LIMIT_ERR : s.value().replace(from, into)));
                     }
                 }
             }
@@ -851,14 +930,7 @@ public final class SynxEngine {
                 String genType = markerArg(markers, "once", 1);
                 if (genType == null) genType = "uuid";
                 Path lockPath = opts.basePath == null ? Path.of(".synx.lock") : joinPath(opts.basePath, ".synx.lock");
-                String locked = lockPath == null ? null : readLockValue(lockPath, key);
-                if (locked != null) {
-                    obj.set(key, SynxValue.ofString(locked));
-                } else {
-                    String generated = generateOnce(genType);
-                    if (lockPath != null) writeLockValue(lockPath, key, generated);
-                    obj.set(key, SynxValue.ofString(generated));
-                }
+                obj.set(key, SynxValue.ofString(onceValue(lockPath, key, genType)));
             }
 
             // :version:OP:REQUIRED
@@ -879,7 +951,8 @@ public final class SynxEngine {
                         obj.set(key, SynxValue.ofString("WATCH_ERR: max include depth (" + maxDepth + ") exceeded"));
                         return;
                     }
-                    Jail jail = jailPath(basePath(), fp.value());
+                    String shown = secret ? "[SECRET]" : fp.value();
+                    Jail jail = jailPath(basePath(), fp.value(), shown);
                     if (jail.error != null) {
                         obj.set(key, SynxValue.ofString("WATCH_ERR: " + jail.error));
                         return;
@@ -891,7 +964,7 @@ public final class SynxEngine {
                     }
                     String keyPath = markerArg(markers, "watch", 1);
                     try {
-                        String content = readBudgeted(jail.path, fp.value());
+                        String content = readBudgeted(jail.path, shown);
                         if (keyPath != null) {
                             SynxValue v = extractFromFileContent(content, keyPath, fileExtension(jail.path));
                             obj.set(key, v == null ? SynxValue.ofNull() : v);
@@ -920,7 +993,11 @@ public final class SynxEngine {
                 String label = markerArg(markers, "prompt", 1);
                 if (label == null) label = key;
                 SynxValue v = obj.get(key);
-                if (v != null) obj.set(key, SynxValue.ofString(label + " (SYNX):\n```synx\n" + stringifyPrompt(v, 0) + "```"));
+                if (v != null) {
+                    String block = label + " (SYNX):\n```synx\n" + stringifyPrompt(v, 0) + "```";
+                    if (!budget.charge(SynxBudget.textBytes(block))) block = SynxBudget.LIMIT_ERR;
+                    obj.set(key, SynxValue.ofString(block));
+                }
             }
 
             // custom markers (stand-in for the reference's WASM markers)
@@ -930,6 +1007,9 @@ public final class SynxEngine {
                     SynxMarkerFn fn = opts.markerFns.get(mk);
                     if (fn == null) continue;
                     SynxValue cur = obj.get(key);
+                    // safety: a custom marker sees the mask, not the secret — a key of a
+                    // `:secret` group is masked only with the group.
+                    if (secret && cur != null) cur = maskSecretValue(SynxObject.deepCopy(cur));
                     SynxValue out = fn.apply(key, m.args, cur == null ? SynxValue.ofNull() : cur);
                     obj.set(key, out == null ? SynxValue.ofNull() : out);
                 }
@@ -949,35 +1029,47 @@ public final class SynxEngine {
          */
         String substituteCalcVars(String expr, SynxObject local, String selfKey) {
             boolean localIsRoot = root != null && root == local;
+            CalcKeys own = calcKeys(local);
+            SynxObject outer = localIsRoot ? null : root;
+            CalcKeys rootKeys = root == null ? null : calcKeys(root);
+            CalcKeys outerKeys = outer == null ? null : rootKeys;
+
+            // perf: every special key is looked at for every expression below, which 4 000
+            // keys like `a-1` next to 4 000 `:calc` lines made seconds of. When the
+            // expression has fewer places for a key than there are keys, it is the places
+            // that are looked at.
+            long keys = own.special.length + (outerKeys == null ? 0 : outerKeys.special.length);
+            long lengths = Math.min(Math.max(own.lengths.length, rootKeys == null ? 0 : rootKeys.lengths.length), expr.length());
+            if (keys > 64 && expr.length() * (lengths + 1) * Math.min(expr.length() / 2 + 1, 16) < keys) {
+                String resolved = substituteByPlace(expr, local, own, selfKey);
+                if (resolved == null || outer == null) return resolved;
+                return substituteByPlace(resolved, outer, outerKeys, null);
+            }
+
             boolean special = false;
-            if (root != null) {
-                for (String k : rootSpecial) {
-                    if (valueAsNumber(root.get(k)) != null) { special = true; break; }
+            if (rootKeys != null) {
+                for (int at : rootKeys.special) {
+                    if (valueAsNumber(root.get(rootKeys.keys.get(at))) != null) { special = true; break; }
                 }
             }
             if (!special && !localIsRoot) {
-                for (var e : local) {
-                    if (!e.getKey().equals(selfKey) && valueAsNumber(e.getValue()) != null && isCalcSpecialKey(e.getKey())) {
-                        special = true;
-                        break;
-                    }
+                for (int at : own.special) {
+                    String k = own.keys.get(at);
+                    if (!k.equals(selfKey) && valueAsNumber(local.get(k)) != null) { special = true; break; }
                 }
             }
             if (special) {
-                String resolved = expr;
-                List<SynxObject> maps = new ArrayList<>();
-                maps.add(local);
-                if (!localIsRoot && root != null) maps.add(root);
-                for (SynxObject mm : maps) {
-                    for (var e : mm) {
-                        if (mm == local && e.getKey().equals(selfKey)) continue;
-                        Double n = valueAsNumber(e.getValue());
-                        if (n == null) continue;
-                        resolved = replaceWord(resolved, e.getKey(), SynxNumbers.formatNumber(n));
-                        if (SynxParser.utf8Len(resolved, 0, resolved.length()) > MAX_CALC_RESOLVED_LEN) return null;
-                    }
+                // Exact sequential whole-word replacement, object before root.
+                List<String> words = new ArrayList<>();
+                for (int i = 0; i < expr.length(); ) {
+                    int start = i;
+                    while (i < expr.length() && isWordChar(expr.charAt(i))) i++;
+                    if (i > start) words.add(expr.substring(start, i));
+                    else i++;
                 }
-                return resolved;
+                String resolved = replaceInOrder(expr, local, own, selfKey, words);
+                if (resolved == null || outer == null) return resolved;
+                return replaceInOrder(resolved, outer, outerKeys, null, words);
             }
 
             StringBuilder out = new StringBuilder(expr.length() + 16);
@@ -1043,9 +1135,83 @@ public final class SynxEngine {
             return out.toString();
         }
 
+        /** Markers replace values, never keys, so an object's names are gathered once. */
+        CalcKeys calcKeys(SynxObject obj) {
+            return calcKeys.computeIfAbsent(obj, CalcKeys::new);
+        }
+
+        /**
+         * Replaces, in document order, the special keys and the keys that are words of the
+         * expression. Null when the result grows past the cap.
+         */
+        private String replaceInOrder(String resolved, SynxObject map, CalcKeys keys, String selfKey, List<String> words) {
+            int[] candidates = Arrays.copyOf(keys.special, keys.special.length + words.size());
+            int n = keys.special.length;
+            for (String word : words) {
+                Integer at = keys.at.get(word);
+                if (at != null) candidates[n++] = at;
+            }
+            Arrays.sort(candidates, 0, n);
+            for (int i = 0; i < n; i++) {
+                if (i > 0 && candidates[i] == candidates[i - 1]) continue;
+                String key = keys.keys.get(candidates[i]);
+                // perf: nearly no special key stands in a given expression.
+                if (key.equals(selfKey) || resolved.indexOf(key) < 0) continue;
+                Double number = valueAsNumber(map.get(key));
+                if (number == null) continue;
+                resolved = replaceWord(resolved, key, SynxNumbers.formatNumber(number));
+                if (SynxParser.utf8Len(resolved, 0, resolved.length()) > MAX_CALC_RESOLVED_LEN) return null;
+            }
+            return resolved;
+        }
+
+        /**
+         * {@link #replaceInOrder} by what stands in the expression: of the keys found in it as
+         * whole words the first in document order is replaced, then the first after that one.
+         */
+        private String substituteByPlace(String resolved, SynxObject map, CalcKeys keys, String selfKey) {
+            int from = 0;
+            for (int at = firstKeyIn(resolved, map, keys, from, selfKey); at >= 0;
+                    at = firstKeyIn(resolved, map, keys, from, selfKey)) {
+                String key = keys.keys.get(at);
+                resolved = replaceWord(resolved, key, SynxNumbers.formatNumber(valueAsNumber(map.get(key))));
+                if (SynxParser.utf8Len(resolved, 0, resolved.length()) > MAX_CALC_RESOLVED_LEN) return null;
+                from = at + 1;
+            }
+            return resolved;
+        }
+
+        /** The first key, at {@code from} or later, that holds a number and is a whole word of {@code text}. */
+        private int firstKeyIn(String text, SynxObject map, CalcKeys keys, int from, String selfKey) {
+            int best = -1;
+            int n = text.length();
+            for (int start = 0; start < n; start++) {
+                if (Character.isLowSurrogate(text.charAt(start)) || start > 0 && isWordChar(text.charAt(start - 1))) continue;
+                // An ordinary key is a run of word characters, whole.
+                int run = 0;
+                while (start + run < n && isWordChar(text.charAt(start + run))) run++;
+                if (run > 0) best = earlier(best, text.substring(start, start + run), map, keys, from, selfKey);
+                for (int length : keys.lengths) {
+                    int end = start + length;
+                    if (end > n) break;
+                    if (end != start + run && (end == n || !isWordChar(text.charAt(end)))) {
+                        best = earlier(best, text.substring(start, end), map, keys, from, selfKey);
+                    }
+                }
+            }
+            return best;
+        }
+
+        private int earlier(int best, String word, SynxObject map, CalcKeys keys, int from, String selfKey) {
+            Integer at = keys.at.get(word);
+            if (at == null || at < from || best >= 0 && best <= at || word.equals(selfKey)) return best;
+            return valueAsNumber(map.get(word)) == null ? best : at;
+        }
+
         // ─── interpolation ──────────────────────────────────────────────────
 
-        String resolveInterpolation(String tpl, SynxObject local) {
+        /** The text with its <code>{…}</code> filled in; null when it would pass {@code limit} bytes. */
+        String resolveInterpolation(String tpl, SynxObject local, long limit) {
             StringBuilder out = new StringBuilder(tpl.length());
             long bytes = 0;
             int i = 0;
@@ -1075,11 +1241,13 @@ public final class SynxEngine {
                             }
                             if (val != null) {
                                 bytes = appendCapped(out, bytes, valueToString(val), MAX_ENGINE_SCRATCH);
+                                if (bytes > limit) return null;
                             } else {
                                 out.append('{');
                                 bytes++;
                                 bytes = appendCapped(out, bytes, inner, MAX_ENGINE_SCRATCH - 1);
                                 if (bytes < MAX_ENGINE_SCRATCH) { out.append('}'); bytes++; }
+                                if (bytes > limit) return null;
                             }
                             i = close + 1;
                             continue;
@@ -1093,7 +1261,13 @@ public final class SynxEngine {
                 }
                 i += w;
             }
-            return out.toString();
+            return bytes > limit ? null : out.toString();
+        }
+
+        /** The value {@code :once} gives {@code key}: the locked one, else a new one, saved there. */
+        String onceValue(Path lockPath, String key, String genType) {
+            if (lockPath == null) return generateOnce(genType);
+            return INCLUDE_STATE.get().locks.computeIfAbsent(lockPath, SynxLock::new).value(key, () -> generateOnce(genType));
         }
 
         // ─── inheritance and secrets ────────────────────────────────────────
@@ -1119,17 +1293,39 @@ public final class SynxEngine {
                     parentsList.add(parents);
                 }
             }
+            // Root groups marked `:secret`: what is inherited from them stays secret.
+            Set<String> secretGroups = new HashSet<>();
+            for (var e : rootMeta.entrySet()) {
+                if (e.getValue().isSecret()) secretGroups.add(e.getKey());
+            }
+            // perf: the declarations nested under each `object.field`, found once; every
+            // inherited field used to walk the whole metadata table for them.
+            Map<String, List<String>> nestedIndex = new HashMap<>();
+            for (String p : meta.keySet()) indexNested(nestedIndex, p);
             for (int ix = 0; ix < childAndParents.size(); ix++) {
                 String childKey = childAndParents.get(ix)[0];
                 if (!(root.get(childKey) instanceof SynxValue.Obj child)) continue;
                 SynxObject merged = new SynxObject();
                 Map<String, String> source = new HashMap<>(); // field → parent; absent = the child
+                boolean withinBudget = true;
+                parents:
                 for (String pn : parentsList.get(ix)) {
                     if (!(root.get(pn) instanceof SynxValue.Obj parent)) continue;
                     for (var e : parent.map()) {
+                        // Every inherited field is a copy, charged to the budget.
+                        SynxBudget.Cost cost = SynxBudget.costWithin(e.getValue(), budget.room());
+                        if (cost == null) budget.spend();
+                        if (cost == null || !budget.charge(cost.bytes() + SynxBudget.textBytes(e.getKey()))) {
+                            withinBudget = false;
+                            break parents;
+                        }
                         merged.set(e.getKey(), SynxObject.deepCopy(e.getValue()));
                         source.put(e.getKey(), pn);
                     }
+                }
+                if (!withinBudget) {
+                    root.set(childKey, SynxValue.ofString(SynxBudget.LIMIT_ERR));
+                    continue;
                 }
                 for (var e : child.map()) {
                     merged.set(e.getKey(), e.getValue());
@@ -1144,24 +1340,75 @@ public final class SynxEngine {
                     String parentName = source.get(k);
                     String from = parentName == null ? childKey : parentName;
                     Map<String, SynxMeta> mm = meta.get(SynxParser.keySegment(from));
-                    if (mm != null && mm.get(k) != null) top.put(k, copyMeta(mm.get(k)));
-                    if (parentName != null) {
-                        String prefix = SynxParser.keySegment(parentName) + "." + SynxParser.keySegment(k);
-                        for (var pe : meta.entrySet()) {
-                            String p = pe.getKey();
-                            if (!p.startsWith(prefix)) continue;
-                            String rest = p.substring(prefix.length());
-                            if (!rest.isEmpty() && rest.charAt(0) != '.') continue;
-                            nestedPaths.add(childSeg + "." + SynxParser.keySegment(k) + rest);
-                            nestedMeta.add(copyMetaMap(pe.getValue()));
+                    // safety: declarations are copies as well, charged like the values.
+                    if (mm != null && mm.get(k) != null) {
+                        if (parentName != null
+                                && !budget.charge(SynxBudget.metaCost(k, mm.get(k)) + splitCost(merged.get(k), mm.get(k)))) {
+                            withinBudget = false;
+                            break;
+                        }
+                        top.put(k, copyMeta(mm.get(k)));
+                    }
+                    if (parentName == null) continue;
+                    // safety: a copy of a field of a `:secret` group is that field. The copies
+                    // were taken before the group was masked and carried no mark of their own,
+                    // so the child printed all the parent hid.
+                    if (secretGroups.contains(parentName)) {
+                        SynxMeta declared = top.get(k);
+                        if (declared == null || !declared.isSecret()) {
+                            if (!budget.charge(2L * SynxBudget.VALUE_COST + SynxBudget.textBytes(k))) {
+                                withinBudget = false;
+                                break;
+                            }
+                            if (declared == null) {
+                                declared = new SynxMeta();
+                                top.put(k, declared);
+                            }
+                            declared.markers.add(0, "secret");
                         }
                     }
+                    String prefix = SynxParser.keySegment(parentName) + "." + SynxParser.keySegment(k);
+                    for (String p : nestedIndex.getOrDefault(prefix, List.of())) {
+                        Map<String, SynxMeta> sub = meta.get(p);
+                        if (sub == null) continue;
+                        long split = 0;
+                        String rest = p.substring(prefix.length());
+                        SynxObject group = objectAt(merged.get(k), rest.startsWith(".") ? rest.substring(1) : rest);
+                        if (group != null) {
+                            for (var e : sub.entrySet()) split += splitCost(group.get(e.getKey()), e.getValue());
+                        }
+                        if (!budget.charge(SynxBudget.metaMapCost(sub) + SynxBudget.textBytes(p) + split)) {
+                            withinBudget = false;
+                            break;
+                        }
+                        nestedPaths.add(childSeg + "." + SynxParser.keySegment(k) + p.substring(prefix.length()));
+                        nestedMeta.add(copyMetaMap(sub));
+                    }
+                }
+                if (!withinBudget) {
+                    root.set(childKey, SynxValue.ofString(SynxBudget.LIMIT_ERR));
+                    continue;
                 }
                 root.set(childKey, SynxValue.ofObject(merged));
                 if (top.isEmpty()) meta.remove(childSeg);
                 else meta.put(childSeg, top);
-                for (int j = 0; j < nestedPaths.size(); j++) meta.put(nestedPaths.get(j), nestedMeta.get(j));
+                for (int j = 0; j < nestedPaths.size(); j++) {
+                    // A later child may inherit from this one: its copies are indexed too.
+                    if (!meta.containsKey(nestedPaths.get(j))) indexNested(nestedIndex, nestedPaths.get(j));
+                    meta.put(nestedPaths.get(j), nestedMeta.get(j));
+                }
             }
+        }
+
+        /** Files a metadata path under the {@code object.field} it starts with. */
+        private static void indexNested(Map<String, List<String>> index, String p) {
+            int dots = 0, end = p.length();
+            for (int i = 0; i < p.length(); i++) {
+                char c = p.charAt(i);
+                if (c == '\\') i++;
+                else if (c == '.' && ++dots == 2) { end = i; break; }
+            }
+            if (dots >= 1) index.computeIfAbsent(p.substring(0, end), k -> new ArrayList<>()).add(p);
         }
 
         /**
@@ -1182,7 +1429,7 @@ public final class SynxEngine {
             Map<String, SynxMeta> mm = meta.get(path.toString());
             if (mm != null) {
                 for (var e : mm.entrySet()) {
-                    if (!e.getValue().hasMarker("secret")) continue;
+                    if (!e.getValue().isSecret()) continue;
                     SynxValue val = obj.get(e.getKey());
                     if (val == null || val instanceof SynxValue.Secret || val instanceof SynxValue.Null) continue;
                     obj.set(e.getKey(), maskSecretValue(SynxObject.deepCopy(val)));
@@ -1212,9 +1459,72 @@ public final class SynxEngine {
                         pushItem(idx);
                         maskSecretLiterals(items.get(idx));
                         path.setLength(listLen);
+                    } else if (items.get(idx) instanceof SynxValue.Str) {
+                        // `- token:secret hunter2` with nothing under it is a text and has
+                        // no turn of its own: it stays masked.
+                        pushItem(idx);
+                        Map<String, SynxMeta> declared = meta.get(path.toString());
+                        if (declared != null && declared.values().stream().anyMatch(SynxMeta::isSecret)) {
+                            items.set(idx, maskSecretValue(items.get(idx)));
+                        }
+                        path.setLength(listLen);
                     }
                 }
             }
+        }
+
+        /**
+         * Hides what an item {@code - db:secret} holds.
+         *
+         * <p>safety: every line under the dash belongs to the item, so there {@code db} is an
+         * empty group and {@code pass}, written as if it were in it, was printed. Each other
+         * key of such an item is given the marker, first in its chain.
+         */
+        void spreadItemSecrets() {
+            for (var level : meta.entrySet()) {
+                Map<String, SynxMeta> mm = level.getValue();
+                if (!level.getKey().contains(".#") || mm.values().stream().noneMatch(SynxMeta::isOnlySecret)) continue;
+                SynxObject item = objectAt(level.getKey());
+                if (item == null || item.isEmpty()) continue;
+                List<String> keys = item.keys();
+                SynxMeta head = mm.get(keys.get(0));
+                if (head == null || !head.isOnlySecret() || !isValueless(item.get(keys.get(0)), head.typeHint)) continue;
+                for (String key : keys.subList(1, keys.size())) {
+                    SynxMeta declared = mm.computeIfAbsent(key, k -> new SynxMeta());
+                    if (!declared.isSecret()) declared.markers.add(0, "secret");
+                }
+            }
+        }
+
+        /**
+         * Is this what a head without a value parses to: an empty group, or with a type what
+         * that type makes of an empty text ({@code - db(object):secret} is {@code ""})?
+         */
+        private static boolean isValueless(SynxValue v, String hint) {
+            if (v instanceof SynxValue.Obj group) return group.map().isEmpty();
+            if (v instanceof SynxValue.Str s && s.value().isEmpty()) return true;
+            // A random type makes no fixed value of an empty text.
+            return hint != null && !hint.startsWith("random") && v.equals(SynxParser.castTyped("", hint));
+        }
+
+        /** The object a metadata path names, or null when the document has none there. */
+        private SynxObject objectAt(String metaPath) {
+            return objectAt(rootValue, metaPath);
+        }
+
+        private static SynxObject objectAt(SynxValue from, String metaPath) {
+            SynxValue cur = from;
+            for (String seg : SynxParser.metaPathSegments(metaPath)) {
+                if (cur instanceof SynxValue.Obj o) {
+                    cur = o.map().get(seg);
+                } else if (cur instanceof SynxValue.Arr a && seg.startsWith("#")) {
+                    Long i = SynxNumbers.parseU64(seg.substring(1));
+                    cur = i == null || i < 0 || i >= a.values().size() ? null : a.values().get(i.intValue());
+                } else {
+                    return null;
+                }
+            }
+            return cur instanceof SynxValue.Obj o ? o.map() : null;
         }
 
         // ─── registries and validation ──────────────────────────────────────
@@ -1270,7 +1580,7 @@ public final class SynxEngine {
                 }
                 return;
             }
-            String msg = constraintViolation(key, v, c);
+            String msg = constraintViolation(key, v, c, inSecret);
             if (msg != null) {
                 obj.set(key, SynxValue.ofString(msg));
                 report(msg);
@@ -1286,7 +1596,7 @@ public final class SynxEngine {
                 SynxValue val = obj.get(key);
                 SynxConstraints c = cons.get(key);
                 if (c != null && !isFieldError(val)) {
-                    String msg = constraintViolation(key, val, c);
+                    String msg = constraintViolation(key, val, c, opts.inSecret);
                     if (msg != null) {
                         val = SynxValue.ofString(msg);
                         obj.set(key, val);
@@ -1362,14 +1672,15 @@ public final class SynxEngine {
                 if (!isContainedRelative(ud.pkg())) continue;
                 Path pkgDir = joinPath(pkgRoot.toString(), ud.pkg());
                 if (pkgDir == null) continue;
+                if (leavesBase(pkgDir.resolve("synx-pkg.synx"))) continue;
                 Path entry = readManifestMain(pkgDir);
                 if (entry == null) entry = pkgDir.resolve("src").resolve("main.synx");
-                if (!Files.isRegularFile(entry) || checkFileSize(entry) != null) continue;
+                if (!Files.isRegularFile(entry) || checkFileSize(entry) != null || leavesBase(entry)) continue;
                 Path opened;
                 try { opened = entry.toRealPath(); } catch (IOException | RuntimeException e) { opened = entry; }
                 if (includeEnter(opened, ud.pkg()) != null) continue;
                 try {
-                    out.put(ud.alias(), parseIncluded(readBudgeted(entry, ud.pkg()), entry));
+                    out.put(ud.alias(), parseIncluded(readBudgeted(entry, ud.pkg()), entry, opts.inSecret));
                 } catch (ReadRefused e) {
                     continue;
                 } finally {
@@ -1379,6 +1690,20 @@ public final class SynxEngine {
             return out;
         }
 
+        /**
+         * A package file that exists and really lies outside the base directory: a link put in
+         * {@code synx_packages} would have any file of the user's read as a package. A host
+         * that names a packages path vouches for it.
+         */
+        private boolean leavesBase(Path file) {
+            if (opts.packagesPath != null || !exists(file)) return false;
+            try {
+                return !file.toRealPath().startsWith(Path.of(basePath().isEmpty() ? "." : basePath()).toRealPath());
+            } catch (IOException | RuntimeException e) {
+                return true;
+            }
+        }
+
         void loadIncludes(List<SynxIncludeDirective> directives) {
             if (directives == null || opts.includeDepth >= maxIncludeDepth()) return;
             for (SynxIncludeDirective inc : directives) {
@@ -1386,7 +1711,7 @@ public final class SynxEngine {
                 if (jail.error != null || checkFileSize(jail.path) != null) continue;
                 if (jail.path != null && includeEnter(jail.path, inc.path()) != null) continue;
                 try {
-                    includes.put(inc.alias(), parseIncluded(readBudgeted(jail.path, inc.path()), jail.path));
+                    includes.put(inc.alias(), parseIncluded(readBudgeted(jail.path, inc.path()), jail.path, opts.inSecret));
                 } catch (ReadRefused e) {
                     continue;
                 } finally {
@@ -1399,7 +1724,7 @@ public final class SynxEngine {
     // ─── constraints ────────────────────────────────────────────────────────
 
     /** The error a value earns against its constraints, or {@code null}; the first failing check wins. */
-    static String constraintViolation(String key, SynxValue val, SynxConstraints c) {
+    static String constraintViolation(String key, SynxValue val, SynxConstraints c, boolean inSecret) {
         // A key written without a value parses as an empty group; for `[required]` that is
         // the missing value, not a present object.
         boolean isMissing = val instanceof SynxValue.Null
@@ -1442,11 +1767,14 @@ public final class SynxEngine {
             n = (double) s.value().codePointCount(0, s.value().length());
         }
         if (n != null) {
+            // why: a number in a `:secret` group is not masked yet; of a text only the
+            // length is ever told.
+            String shown = inSecret && !(val instanceof SynxValue.Str) ? "[SECRET]" : SynxNumbers.display(n);
             if (c.min != null && n < c.min) {
-                return "CONSTRAINT_ERR: '" + key + "' value " + SynxNumbers.display(n) + " is below min " + SynxNumbers.display(c.min);
+                return "CONSTRAINT_ERR: '" + key + "' value " + shown + " is below min " + SynxNumbers.display(c.min);
             }
             if (c.max != null && n > c.max) {
-                return "CONSTRAINT_ERR: '" + key + "' value " + SynxNumbers.display(n) + " exceeds max " + SynxNumbers.display(c.max);
+                return "CONSTRAINT_ERR: '" + key + "' value " + shown + " exceeds max " + SynxNumbers.display(c.max);
             }
         }
         // Over-long, invalid and backtracking-prone patterns never reject.
@@ -1462,45 +1790,28 @@ public final class SynxEngine {
     }
 
     private static final int MAX_CACHED_PATTERNS = 256;
-    private static final Pattern NO_MATCHER = Pattern.compile("");
-    private static final Map<String, Pattern> PATTERNS = new ConcurrentHashMap<>();
+    /** why: one compiled pattern may hold a third of a million instructions, so a count is no bound. */
+    private static final long MAX_CACHED_INSTRUCTIONS = 1_000_000;
+    private static final Map<String, Optional<SynxPattern>> PATTERNS = new ConcurrentHashMap<>();
+    private static final AtomicLong cachedInstructions = new AtomicLong();
 
     /**
      * Whether {@code s} fails {@code [pattern:…]}. Compiled patterns are cached (bounded). A
-     * pattern the reference's {@code regex} crate refuses — nested quantifiers, look-around,
-     * back-references, atomic groups, possessive quantifiers — never rejects.
+     * pattern with nested quantifiers, or one the reference's {@code regex} crate refuses, never
+     * rejects.
      */
     static boolean patternRejects(String pat, String s) {
-        Pattern re = PATTERNS.get(pat);
+        Optional<SynxPattern> re = PATTERNS.get(pat);
         if (re == null) {
-            if (PATTERNS.size() >= MAX_CACHED_PATTERNS) PATTERNS.clear();
-            re = NO_MATCHER;
-            if (!hasNestedQuantifier(pat) && !usesBacktrackingOnlySyntax(pat)) {
-                try {
-                    re = Pattern.compile(pat, Pattern.UNICODE_CHARACTER_CLASS);
-                } catch (PatternSyntaxException ignored) {
-                    re = NO_MATCHER;
-                }
+            re = Optional.ofNullable(hasNestedQuantifier(pat) ? null : SynxPattern.compile(pat));
+            long size = re.map(SynxPattern::size).orElse(1);
+            if (PATTERNS.size() >= MAX_CACHED_PATTERNS || cachedInstructions.get() + size > MAX_CACHED_INSTRUCTIONS) {
+                PATTERNS.clear();
+                cachedInstructions.set(0);
             }
-            PATTERNS.put(pat, re);
+            if (PATTERNS.put(pat, re) == null) cachedInstructions.addAndGet(size);
         }
-        return re != NO_MATCHER && !re.matcher(s).find();
-    }
-
-    private static boolean usesBacktrackingOnlySyntax(String p) {
-        if (p.contains("(?=") || p.contains("(?!") || p.contains("(?<=") || p.contains("(?<!") || p.contains("(?>")
-                || p.contains("\\k<")) return true;
-        for (int i = 0; i + 1 < p.length(); i++) {
-            char c = p.charAt(i);
-            if (c == '\\') {
-                char d = p.charAt(i + 1);
-                if (d >= '1' && d <= '9') return true;
-                i++;
-                continue;
-            }
-            if ((c == '*' || c == '+' || c == '?' || c == '}') && p.charAt(i + 1) == '+') return true;
-        }
-        return false;
+        return re.isPresent() && !re.get().matches(s);
     }
 
     /**
@@ -1770,6 +2081,23 @@ public final class SynxEngine {
         return bytes + SynxParser.utf8Len(s, 0, end);
     }
 
+    /**
+     * The error {@code :calc} leaves. What it quotes is a piece of the expression, which under
+     * {@code :secret} is the value.
+     */
+    private static String calcError(String error, boolean secret) {
+        int open = error.indexOf('\''), close = error.lastIndexOf('\'');
+        if (!secret || open < 0 || open >= close) return "CALC_ERR: " + error;
+        return "CALC_ERR: " + error.substring(0, open + 1) + "[SECRET]" + error.substring(close);
+    }
+
+    /** Non-overlapping occurrences of {@code part} in {@code s}. */
+    private static long countOf(String s, String part) {
+        long n = 0;
+        for (int at = s.indexOf(part); at >= 0; at = s.indexOf(part, at + part.length())) n++;
+        return n;
+    }
+
     static String delimiterFromKeyword(String k) {
         switch (k) {
             case "space": return " ";
@@ -1781,6 +2109,49 @@ public final class SynxEngine {
             case "slash": return "/";
             default:      return k;
         }
+    }
+
+    /** What {@code :split} in this chain cuts at. */
+    private static String splitSeparator(List<String> markers) {
+        String d = markerArg(markers, "split", 1);
+        return d == null ? "," : delimiterFromKeyword(d);
+    }
+
+    /** The items {@code :split} makes of a text. */
+    private static List<String> splitParts(String text, String sep) {
+        List<String> parts = new ArrayList<>();
+        for (String part : splitLiteral(text, sep)) {
+            String p = SynxParser.trim(part);
+            if (!p.isEmpty()) parts.add(p);
+        }
+        return parts;
+    }
+
+    /**
+     * What the items of a copied {@code key:split} text will cost. The text may be one of a list
+     * or a group that {@code :random}, {@code :geo} or {@code :i18n} picks from first, or a
+     * default in the chain itself: the longest counts.
+     */
+    // safety: `:split` charges what the chain copied, and an inherited text was copied before any
+    // chain ran: 500 children of one 100 KB list took 750 MB.
+    private static long splitCost(SynxValue v, SynxMeta m) {
+        if (!m.markers.contains("split")) return 0;
+        String sep = splitSeparator(m.markers);
+        int most = mostParts(v, sep);
+        for (String text : m.markers) most = Math.max(most, splitParts(text, sep).size());
+        return (long) most * SynxBudget.VALUE_COST;
+    }
+
+    private static int mostParts(SynxValue v, String sep) {
+        int most = 0;
+        if (v instanceof SynxValue.Str s) {
+            most = splitParts(s.value(), sep).size();
+        } else if (v instanceof SynxValue.Arr a) {
+            for (SynxValue item : a.values()) most = Math.max(most, mostParts(item, sep));
+        } else if (v instanceof SynxValue.Obj o) {
+            for (String key : o.map().keys()) most = Math.max(most, mostParts(o.map().get(key), sep));
+        }
+        return most;
     }
 
     /** {@code str::split} on a literal separator; an empty separator splits into code points. */
@@ -2043,40 +2414,6 @@ public final class SynxEngine {
         }
     }
 
-    // ─── :once lock file ────────────────────────────────────────────────────
-
-    static String readLockValue(Path lockPath, String key) {
-        String content;
-        try { content = readUtf8(lockPath); } catch (IOException e) { return null; }
-        for (String line : rustLines(content)) {
-            if (line.startsWith(key) && line.startsWith(" ", key.length())) {
-                return SynxParser.trimStart(line.substring(key.length()));
-            }
-        }
-        return null;
-    }
-
-    static void writeLockValue(Path lockPath, String key, String value) {
-        List<String> lines;
-        try { lines = new ArrayList<>(rustLines(readUtf8(lockPath))); } catch (IOException e) { lines = new ArrayList<>(); }
-        String newLine = key + " " + value;
-        boolean found = false;
-        for (int i = 0; i < lines.size(); i++) {
-            String line = lines.get(i);
-            if (line.startsWith(key) && line.startsWith(" ", key.length())) {
-                lines.set(i, newLine);
-                found = true;
-                break;
-            }
-        }
-        if (!found) lines.add(newLine);
-        try {
-            Files.writeString(lockPath, String.join("\n", lines) + "\n", StandardCharsets.UTF_8);
-        } catch (IOException ignored) {
-            // The reference ignores a failed write too.
-        }
-    }
-
     /** Rust {@code str::lines}: split on LF, drop one CR per line, no empty last line. */
     static List<String> rustLines(String s) {
         List<String> out = new ArrayList<>();
@@ -2090,12 +2427,30 @@ public final class SynxEngine {
 
     private record Jail(Path path, String error) {}
 
+    /** The key names of one object as {@code :calc} looks them up. */
+    private static final class CalcKeys {
+        final List<String> keys;
+        final Map<String, Integer> at = new HashMap<>();
+        /** Positions of the keys a token lookup cannot find, ascending, and their lengths. */
+        final int[] special, lengths;
+
+        CalcKeys(SynxObject obj) {
+            keys = obj.keys();
+            for (int i = 0; i < keys.size(); i++) at.put(keys.get(i), i);
+            special = java.util.stream.IntStream.range(0, keys.size()).filter(i -> isCalcSpecialKey(keys.get(i))).toArray();
+            lengths = Arrays.stream(special).map(i -> keys.get(i).length()).sorted().distinct().toArray();
+        }
+    }
+
     private record PreInclude(String path, SynxValue root) {}
 
     /** Keeps {@code file} inside {@code base}: the path to read, or the reference's SECURITY error. */
-    private static Jail jailPath(String base, String file) {
+    private static Jail jailPath(String base, String file) { return jailPath(base, file, file); }
+
+    /** As {@link #jailPath(String, String)}, quoting {@code shown} where an error names the path. */
+    private static Jail jailPath(String base, String file, String shown) {
         if (!file.isEmpty() && (file.charAt(0) == '/' || file.charAt(0) == '\\')) {
-            return new Jail(null, "SECURITY: rooted paths are not allowed: '" + file + "'");
+            return new Jail(null, "SECURITY: rooted paths are not allowed: '" + shown + "'");
         }
         Path fp;
         try {
@@ -2104,12 +2459,12 @@ public final class SynxEngine {
             // Not a path this platform can name: it passes the jail and fails on read.
             return new Jail(null, null);
         }
-        if (fp.isAbsolute()) return new Jail(null, "SECURITY: absolute paths are not allowed: '" + file + "'");
+        if (fp.isAbsolute()) return new Jail(null, "SECURITY: absolute paths are not allowed: '" + shown + "'");
         // safety: `NUL`, `con.txt` or `COM1` in any directory opens a device on Windows —
         // `:include NUL` read it as an empty document, and a console or a serial port blocks
         // the read. synx-core reaches the disk through a verbatim path, where these are
         // ordinary missing files; the same answer is given here.
-        if (IS_WINDOWS && hasDeviceName(fp)) return new Jail(null, "file not found: " + file);
+        if (IS_WINDOWS && hasDeviceName(fp)) return new Jail(null, "file not found: " + shown);
         Path baseCanon;
         try {
             baseCanon = Path.of(base.isEmpty() ? "." : base).toRealPath();
@@ -2125,12 +2480,12 @@ public final class SynxEngine {
             // Judged by the path as the document wrote it, segment by segment: a base
             // directory named `a..b` is no traversal.
             for (String seg : file.split("[/\\\\]")) {
-                if (seg.equals("..")) return new Jail(null, "SECURITY: path traversal detected: '" + file + "'");
+                if (seg.equals("..")) return new Jail(null, "SECURITY: path traversal detected: '" + shown + "'");
             }
-            if (!full.startsWith(baseCanon)) return new Jail(null, "SECURITY: path escapes base directory: '" + file + "'");
+            if (!full.startsWith(baseCanon)) return new Jail(null, "SECURITY: path escapes base directory: '" + shown + "'");
             return new Jail(full, null);
         }
-        if (!fullCanon.startsWith(baseCanon)) return new Jail(null, "SECURITY: path escapes base directory: '" + file + "'");
+        if (!fullCanon.startsWith(baseCanon)) return new Jail(null, "SECURITY: path escapes base directory: '" + shown + "'");
         return new Jail(fullCanon, null);
     }
 

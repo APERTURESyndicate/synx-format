@@ -9,7 +9,10 @@ name: release
 #   NPM_TOKEN                npmjs.com automation token       (Tier 1)
 #   NUGET_API_KEY            nuget.org API key                (Tier 1)
 #   PYPI_API_TOKEN           pypi.org API token (scope: project synx-format) (Tier 1)
-#   PUB_DEV_PUBLISH_TOKEN    pub.dev OIDC token (optional)    (Tier 1)
+#
+# pub.dev takes no secret: it trusts the workflow ("Automated publishing" in the
+# package's admin page), which exists only once a first version has been
+# published by hand.
 #
 #   MAVEN_USERNAME           Sonatype Central username        (Tier 2)
 #   MAVEN_PASSWORD           Sonatype Central password / token
@@ -17,6 +20,13 @@ name: release
 #   MAVEN_GPG_PASSPHRASE     GPG key passphrase
 #   VSCE_PAT                 VS Code Marketplace PAT          (Tier 2)
 #   OVSX_PAT                 Open VSX Registry PAT            (Tier 2)
+#
+# Order: `preflight` asks every registry about its token and compares the
+# versions in the manifests, `tests` runs the whole smoke suite, and every
+# package is built; nothing is published until all of that has passed. crates.io
+# goes first among the publishers, because its token is the one that cannot
+# always be checked in advance. Every publish step skips a version that is
+# already there, so "Re-run failed jobs" finishes a half-done release.
 #
 # Tag format must match `vMAJOR.MINOR.PATCH` (e.g. `v3.6.3`).
 
@@ -38,8 +48,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write       # for GitHub Release creation
-  id-token: write       # for OIDC publishing (pub.dev, npm provenance)
+  contents: read        # jobs that need more ask for it themselves
 
 concurrency:
   group: release-${{ github.ref }}
@@ -49,14 +58,92 @@ env:
   IS_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true }}
 
 jobs:
+  # ─── Before anything is published ────────────────────────────────────
+
+  preflight:
+    name: Check versions and tokens
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Versions
+        run: bash scripts/ci/check-release.sh versions
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: '8.0.x'
+      # `!cancelled()`: one dead token must not hide the next one.
+      - name: npm token
+        if: ${{ !cancelled() && env.IS_DRY_RUN != 'true' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: bash scripts/ci/check-release.sh npm
+      - name: NuGet key
+        if: ${{ !cancelled() && env.IS_DRY_RUN != 'true' }}
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: bash scripts/ci/check-release.sh nuget
+      - name: PyPI token
+        if: ${{ !cancelled() && env.IS_DRY_RUN != 'true' }}
+        env:
+          MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: bash scripts/ci/check-release.sh pypi
+      - name: crates.io token
+        if: ${{ !cancelled() && env.IS_DRY_RUN != 'true' }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: bash scripts/ci/check-release.sh crates
+      - name: Maven Central credentials
+        if: ${{ !cancelled() && env.IS_DRY_RUN != 'true' && inputs.tier2 == true }}
+        env:
+          MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
+          MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
+        run: bash scripts/ci/check-release.sh maven
+      - name: Install vsce + ovsx
+        if: ${{ !cancelled() && inputs.tier2 == true }}
+        run: npm install -g @vscode/vsce@4.1.1 ovsx@1.5.0
+      - name: VS Code Marketplace PAT
+        if: ${{ !cancelled() && env.IS_DRY_RUN != 'true' && inputs.tier2 == true }}
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: vsce verify-pat APERTURESyndicate
+      - name: Open VSX PAT
+        if: ${{ !cancelled() && env.IS_DRY_RUN != 'true' && inputs.tier2 == true }}
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: ovsx verify-pat APERTURESyndicate
+
+  # 3.8.1 went out while this suite was red.
+  tests:
+    name: Tests
+    needs: [preflight]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/bindings-smoke.yml
+
   # ─── Tier 1 ──────────────────────────────────────────────────────────
 
   publish-rust:
     name: Publish crates → crates.io
     runs-on: ubuntu-latest
+    # The first step that cannot be undone waits for every build: in 3.8.0 one
+    # wheel failed after crates, npm and NuGet were already out.
+    needs: [preflight, tests, build-npm, publish-pypi-wheels, publish-pypi-sdist, test-pub]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: '1.93.1'
+      # Build scripts and proc macros run here, where there is no token; the
+      # uploads below pass --no-verify and compile nothing.
+      - name: Build the four crates
+        run: cargo build --release -p synx-core -p synx-format -p synx-cli -p synx-lsp
       - name: cargo publish synx-core
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -81,63 +168,98 @@ jobs:
         working-directory: crates/synx-lsp
         run: bash "$GITHUB_WORKSPACE/scripts/ci/publish-crate.sh" synx-lsp
 
+  # Built in its own job: the dev dependencies run their code where there is
+  # neither a token nor the right to mint one.
+  build-npm:
+    name: Build synx-js
+    runs-on: ubuntu-latest
+    needs: [preflight]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - name: Build and pack
+        working-directory: packages/synx-js
+        run: |
+          npm ci
+          npm run build:all
+          npm pack
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-package
+          path: packages/synx-js/*.tgz
+          if-no-files-found: error
+
   publish-npm:
     name: Publish synx-js → npm
     runs-on: ubuntu-latest
+    needs: [preflight, publish-rust, build-npm]
+    permissions:
+      contents: read
+      id-token: write   # npm provenance
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '20'
+          node-version: '24'
           registry-url: 'https://registry.npmjs.org'
-      - name: Install
-        working-directory: packages/synx-js
-        run: npm ci
-      - name: Build
-        working-directory: packages/synx-js
-        run: npm run build --if-present
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-package
+          path: package
       - name: Publish
-        working-directory: packages/synx-js
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
-          if [ "${{ env.IS_DRY_RUN }}" = "true" ]; then
-            npm publish --dry-run --access public --provenance
-            exit 0
-          fi
-          pkg="$(node -p "require('./package.json').name")"
-          ver="$(node -p "require('./package.json').version")"
+          tarball="$(ls package/*.tgz)"
+          manifest="$(tar -xOf "$tarball" package/package.json)"
+          pkg="$(node -p 'JSON.parse(process.argv[1]).name' "$manifest")"
+          ver="$(node -p 'JSON.parse(process.argv[1]).version' "$manifest")"
           # A re-pushed tag must not fail an already-finished release: npm
-          # rejects republishing a version, and that is the expected state.
+          # rejects republishing a version, even as a dry run.
           if npm view "${pkg}@${ver}" version >/dev/null 2>&1; then
             echo "::notice title=Already published::${pkg} ${ver} is already on npm — nothing to do"
             exit 0
           fi
-          npm publish --access public --provenance
+          if [ "$IS_DRY_RUN" = "true" ]; then
+            npm publish "./$tarball" --dry-run --access public --provenance
+            exit 0
+          fi
+          npm publish "./$tarball" --access public --provenance
 
   publish-nuget:
     name: Publish Synx.Core → NuGet
     runs-on: ubuntu-latest
+    needs: [preflight, publish-rust]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: '8.0.x'
+      # safety: packed into an empty folder outside the checkout, so the push
+      # cannot pick up a .nupkg that came with the tree.
       - name: Pack
         working-directory: parsers/dotnet/src/Synx.Core
-        run: dotnet pack -c Release -o ../../artifacts
+        run: dotnet pack -c Release -o "$RUNNER_TEMP/nupkg"
       - name: Push
         if: env.IS_DRY_RUN != 'true'
-        working-directory: parsers/dotnet/artifacts
+        working-directory: ${{ runner.temp }}/nupkg
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
         run: |
           dotnet nuget push "*.nupkg" \
-            --api-key "${{ secrets.NUGET_API_KEY }}" \
+            --api-key "$NUGET_API_KEY" \
             --source https://api.nuget.org/v3/index.json \
             --skip-duplicate
 
   publish-pypi-wheels:
     name: Build PyPI wheel (${{ matrix.os }} / ${{ matrix.target }})
+    needs: [preflight]
     strategy:
       fail-fast: false
       matrix:
@@ -151,26 +273,33 @@ jobs:
             manylinux: '2_28'
           - os: windows-latest
             target: x64
-          - os: macos-latest
+          # Not macos-latest: GitHub cancels a job that got no arm64 machine in
+          # fifteen minutes, and the whole release waits for these two.
+          - os: macos-15-intel
             target: x86_64
-          - os: macos-latest
+          - os: macos-15-intel
             target: aarch64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - name: Build wheel
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           working-directory: bindings/python
           target: ${{ matrix.target }}
           args: --release --out dist --interpreter "3.9 3.10 3.11 3.12 3.13"
-          sccache: true
+          # No shared compiler cache: what is released is built from source.
+          sccache: false
+          rust-toolchain: '1.93.1'
+          maturin-version: 'v1.17.0'
           manylinux: ${{ matrix.manylinux || 'auto' }}
       - name: Upload wheel artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pypi-wheels-${{ matrix.os }}-${{ matrix.target }}
           path: bindings/python/dist
@@ -178,19 +307,23 @@ jobs:
   publish-pypi-sdist:
     name: Build PyPI sdist
     runs-on: ubuntu-latest
+    needs: [preflight]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - name: Build sdist
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           working-directory: bindings/python
           command: sdist
           args: --out dist
+          maturin-version: 'v1.17.0'
       - name: Upload sdist artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pypi-sdist
           path: bindings/python/dist
@@ -198,48 +331,65 @@ jobs:
   publish-pypi:
     name: Push wheels + sdist → PyPI
     runs-on: ubuntu-latest
-    needs: [publish-pypi-wheels, publish-pypi-sdist]
+    needs: [preflight, publish-rust, publish-pypi-wheels, publish-pypi-sdist]
+    permissions: {}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           pattern: pypi-*
           merge-multiple: true
       - name: Publish to PyPI
         if: env.IS_DRY_RUN != 'true'
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: upload
           args: --skip-existing dist/*
+          maturin-version: 'v1.17.0'
         env:
           MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+
+  # Tests run in their own job: the publishing job's OIDC token must not be
+  # within reach of the test code.
+  test-pub:
+    name: Test the Dart package
+    runs-on: ubuntu-latest
+    needs: [preflight]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1.9.0
+        with:
+          sdk: '3.11.0'
+      - name: Test
+        working-directory: parsers/dart
+        run: |
+          dart pub get
+          dart analyze --fatal-infos
+          dart test
 
   publish-pub:
     name: Publish synx → pub.dev
     runs-on: ubuntu-latest
+    needs: [preflight, publish-rust, test-pub]
+    # Without a credential `dart pub publish` waits for a browser sign-in.
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write   # pub.dev automated publishing
     steps:
-      - uses: actions/checkout@v4
-      - uses: dart-lang/setup-dart@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # With `id-token: write` this also registers the OIDC token for pub.dev.
+      - uses: dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1.9.0
+        with:
+          sdk: '3.11.0'
       - name: Resolve dependencies
         working-directory: parsers/dart
         run: dart pub get
-      - name: Analyze
-        working-directory: parsers/dart
-        run: dart analyze --fatal-infos
-      - name: Test
-        working-directory: parsers/dart
-        run: dart test
-      - name: Check for a pub.dev credential
-        id: pubcred
-        env:
-          TOKEN: ${{ secrets.PUB_DEV_PUBLISH_TOKEN }}
-        run: |
-          if [ -z "$TOKEN" ]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::PUB_DEV_PUBLISH_TOKEN is not set — skipping the pub.dev publish."
-          fi
       - name: Skip if this version is already on pub.dev
-        if: steps.pubcred.outputs.skip != 'true'
         id: pubver
         working-directory: parsers/dart
         run: |
@@ -251,31 +401,30 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "::notice title=Already published::synx ${ver} is already on pub.dev — nothing to do"
           fi
+      # No "skip when there is no credential": a job that published nothing
+      # has to be red.
       - name: Publish
-        if: env.IS_DRY_RUN != 'true' && steps.pubcred.outputs.skip != 'true' && steps.pubver.outputs.skip != 'true'
+        if: env.IS_DRY_RUN != 'true' && steps.pubver.outputs.skip != 'true'
         working-directory: parsers/dart
-        env:
-          PUB_DEV_PUBLISH_ACCESS_TOKEN: ${{ secrets.PUB_DEV_PUBLISH_TOKEN }}
-        run: |
-          # pub.dev OIDC publishing is configured per package at
-          # https://pub.dev/packages/<name>/admin → "Automated publishing".
-          # Once enabled there, `dart pub publish --force` succeeds without a
-          # token; the line below stays valid as a fallback for token mode.
-          dart pub publish --force
+        run: dart pub publish --force
 
   github-release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
     needs: [publish-rust, publish-npm, publish-nuget, publish-pypi]
+    permissions:
+      contents: write
     # The `env` context is NOT available in a job-level `if` — only in step-level
     # ones (as used elsewhere in this file). Referencing it here made the whole
     # workflow file invalid, so every push produced a startup failure and a tag
     # push would never have run the release at all. Spelled out from `github`
     # and `inputs`, which are both valid at job level.
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run != true }}
+    # `ref_type`: a manual run on a branch would make a release named after it.
+    if: ${{ github.ref_type == 'tag' && (github.event_name != 'workflow_dispatch' || inputs.dry_run != true) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
       - name: Extract changelog section for this tag
         id: changelog
@@ -288,7 +437,7 @@ jobs:
             echo "No changelog entry for $TAG — using auto notes." > release-notes.md
           fi
       - name: Create release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           name: ${{ steps.changelog.outputs.version }}
           body_path: release-notes.md
@@ -300,10 +449,33 @@ jobs:
   publish-maven:
     name: Publish Java → Maven Central
     runs-on: ubuntu-latest
+    needs: [preflight, publish-rust]
     if: github.event_name == 'workflow_dispatch' && inputs.tier2 == true
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build + test
+        working-directory: parsers/java
+        run: mvn -B verify
+      - name: Skip if this version is already on Maven Central
+        id: central
+        working-directory: parsers/java
+        run: |
+          ver="$(sed -n 's/^    <version>\([^<]*\)<\/version>.*/\1/p' pom.xml | head -1)"
+          code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 \
+            "https://repo1.maven.org/maven2/com/aperturesyndicate/synx/${ver}/synx-${ver}.pom" || echo 000)"
+          if [ "$code" = "200" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Already published::synx ${ver} is already on Maven Central — nothing to do"
+          fi
+      # The credentials and the signing key appear only after the tests ran.
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        if: env.IS_DRY_RUN != 'true' && steps.central.outputs.skip != 'true'
         with:
           distribution: temurin
           java-version: '17'
@@ -312,25 +484,24 @@ jobs:
           server-password: MAVEN_PASSWORD
           gpg-private-key: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
           gpg-passphrase: MAVEN_GPG_PASSPHRASE
-      - name: Build + deploy
+      - name: Deploy
+        if: env.IS_DRY_RUN != 'true' && steps.central.outputs.skip != 'true'
         working-directory: parsers/java
         env:
           MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
           MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
           MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
-        run: |
-          if [ "${{ env.IS_DRY_RUN }}" = "true" ]; then
-            mvn -B verify
-          else
-            mvn -B deploy -DskipTests=false -Psign
-          fi
+        run: mvn -B deploy -DskipTests -Psign
 
   publish-swift:
     name: Tag Swift Package
     runs-on: macos-latest
+    needs: [preflight, publish-rust]
     if: github.event_name == 'workflow_dispatch' && inputs.tier2 == true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Build + test
         working-directory: parsers/swift
         run: swift build && swift test
@@ -340,12 +511,15 @@ jobs:
   publish-go:
     name: Validate Go module
     runs-on: ubuntu-latest
+    needs: [preflight, publish-rust]
     if: github.event_name == 'workflow_dispatch' && inputs.tier2 == true
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          go-version: 'stable'
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.x'
       - name: Test
         working-directory: parsers/go
         run: go test ./...
@@ -355,28 +529,31 @@ jobs:
   publish-vscode:
     name: Publish VS Code extension
     runs-on: ubuntu-latest
+    needs: [preflight, publish-rust]
     if: github.event_name == 'workflow_dispatch' && inputs.tier2 == true
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          node-version: '20'
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
       - name: Install vsce + ovsx
-        run: npm install -g @vscode/vsce ovsx
+        run: npm install -g @vscode/vsce@4.1.1 ovsx@1.5.0
       - name: Package
         working-directory: integrations/vscode/synx-vscode
         run: |
-          npm install
-          vsce package
+          npm ci
+          vsce package --out synx.vsix
       - name: Publish to VS Code Marketplace
         if: env.IS_DRY_RUN != 'true'
         working-directory: integrations/vscode/synx-vscode
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
-        run: vsce publish
+        run: vsce publish --packagePath synx.vsix --skip-duplicate
       - name: Publish to Open VSX
         if: env.IS_DRY_RUN != 'true'
         working-directory: integrations/vscode/synx-vscode
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
-        run: ovsx publish *.vsix --pat "$OVSX_PAT"
+        run: ovsx publish synx.vsix --skip-duplicate

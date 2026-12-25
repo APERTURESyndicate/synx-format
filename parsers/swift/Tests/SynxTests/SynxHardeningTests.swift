@@ -73,6 +73,19 @@ final class SynxHardeningTests: XCTestCase {
         XCTAssertEqual(root["a27"], .string("LIMIT_ERR: resolution budget exceeded"))
     }
 
+    /// synx-core stops at the same child in each of these.
+    func test_an_inherited_split_is_charged() {
+        let many = String(repeating: "a,", count: 50000), semi = String(repeating: "a;", count: 50000)
+        for body in ["  l:split \(many)\n", "  g\n    l:split \(many)\n",
+                     "  l:random:split\n    - \(many)\n    - \(many)\n", "  l:split:semi:default:\(semi) x\n"] {
+            var doc = "!active\nbase\n" + body
+            for i in 0..<30 { doc += "c\(i):inherit:base\n  n 1\n" }
+            let root = Synx.parseActive(doc, options: SynxOptions(env: [:]))
+            let refused = (0..<30).filter { root["c\($0)"] == .string("LIMIT_ERR: resolution budget exceeded") }
+            XCTAssertEqual(refused.count, 20, String(body.prefix(12)))
+        }
+    }
+
     func test_an_inheritance_chain_is_budgeted_and_linear() {
         // Every link copied the whole metadata table: 2 000 links took more than 40 s.
         var doc = "!active\nb0\n  v 0\n"
@@ -105,6 +118,14 @@ final class SynxHardeningTests: XCTestCase {
         XCTAssertNil(SynxPattern.compile("(?=a)"))
         XCTAssertNil(SynxPattern.compile("\\1"))
         XCTAssertTrue(SynxPattern.compile("(?i)\\p{Greek}+")!.isMatch("ΑΒΓ"))
+    }
+
+    func test_what_only_matches_the_empty_string_is_repeated_once() {
+        XCTAssertEqual(active("a[pattern:a(?:){4000000000}b] zz\nb[pattern:^(?:|){4000000000}$] zz\n"
+                              + "c[pattern:^(?:^){4000000000}a] zz\nd[pattern:a(?:){4000000000}b] ab\n"),
+                       "{\"a\":\"CONSTRAINT_ERR: 'a' does not match pattern /a(?:){4000000000}b/\","
+                       + "\"b\":\"CONSTRAINT_ERR: 'b' does not match pattern /^(?:|){4000000000}$/\","
+                       + "\"c\":\"CONSTRAINT_ERR: 'c' does not match pattern /^(?:^){4000000000}a/\",\"d\":\"ab\"}")
     }
 
     func test_a_pattern_that_backtracks_elsewhere_answers_in_linear_time() {

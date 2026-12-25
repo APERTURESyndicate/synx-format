@@ -52,7 +52,7 @@ pub(crate) fn random_i64() -> i64 {
 /// Random `bool`.
 #[inline]
 pub(crate) fn random_bool() -> bool {
-    next_u64() % 2 == 0
+    next_u64() & 1 == 0
 }
 
 /// Generate a UUID v4 string (non-cryptographic).

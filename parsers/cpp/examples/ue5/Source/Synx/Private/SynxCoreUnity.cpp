@@ -19,3 +19,12 @@
 #include "diff.cpp"           // NOLINT
 #include "binary.cpp"         // NOLINT
 #include "synx.cpp"           // NOLINT
+#include "pattern.cpp"        // NOLINT
+// why: the one file that reaches for <windows.h>; UE5 wants it fenced.
+#if PLATFORM_WINDOWS
+#include "Windows/AllowWindowsPlatformTypes.h"
+#endif
+#include "fs_links.cpp"       // NOLINT
+#if PLATFORM_WINDOWS
+#include "Windows/HideWindowsPlatformTypes.h"
+#endif

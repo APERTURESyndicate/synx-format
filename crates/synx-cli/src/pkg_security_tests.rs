@@ -36,7 +36,7 @@ fn link_dir(target: &Path, link: &Path) -> bool {
             .arg(link)
             .arg(target)
             .output()
-            .map_or(false, |o| o.status.success())
+            .is_ok_and(|o| o.status.success())
     }
 }
 
@@ -285,7 +285,7 @@ impl FakeRegistry {
                     continue;
                 }
                 let mut header = String::new();
-                while reader.read_line(&mut header).map_or(false, |n| n > 2) {
+                while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
                     header.clear();
                 }
                 let path = request_line.split(' ').nth(1).unwrap_or("").to_string();
@@ -650,4 +650,58 @@ fn lock_entries_keep_their_signer() {
 fn search_queries_are_encoded() {
     assert_eq!(url_encode("a&limit=9999 #x"), "a%26limit%3D9999%20%23x");
     assert_eq!(url_encode("текст"), "%D1%82%D0%B5%D0%BA%D1%81%D1%82");
+}
+
+#[test]
+fn pack_does_not_follow_a_linked_directory_on_the_way_to_a_listed_file() {
+    let dir = scratch("pack-through-link");
+    let package = dir.join("package");
+    let outside = dir.join("outside");
+    write(&package.join("src/main.synx"), "k v\n");
+    write(&outside.join("config"), "outside-secret\n");
+    if !link_dir(&outside, &package.join("linked")) {
+        eprintln!("SKIP: cannot create a directory link here");
+        return;
+    }
+    for extra in ["files\n  - src\n  - linked/config\n", "main linked/config\n"] {
+        write(&package.join("synx-pkg.synx"), &format!("{}{}", MANIFEST, extra));
+        let report = pack_report(&package).unwrap();
+        let names: Vec<&str> = report.files.iter().map(|f| f.name.as_str()).collect();
+        assert!(!names.contains(&"linked/config"), "{}: {:?}", extra, names);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pack_replaces_a_file_of_the_archive_name_instead_of_writing_into_it() {
+    let dir = scratch("pack-overwrite");
+    let package = dir.join("package");
+    write(&package.join("synx-pkg.synx"), MANIFEST);
+    write(&package.join("src/main.synx"), "k v\n");
+    let name = pack_report(&package).unwrap().tarball;
+    fs::remove_file(&name).unwrap();
+    // A second name of a file elsewhere, as a link would be.
+    write(&dir.join("precious"), "keep me");
+    fs::hard_link(dir.join("precious"), &name).unwrap();
+    pack_report(&package).unwrap();
+    assert_eq!(fs::read_to_string(dir.join("precious")).unwrap(), "keep me");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_lock_file_is_not_written_through() {
+    let dir = scratch("lock-link");
+    write(&dir.join("precious"), "keep me");
+    std::os::unix::fs::symlink(dir.join("precious"), dir.join(LOCK_FILE)).unwrap();
+    assert!(LockFile::read(&dir).write(&dir).unwrap_err().contains("is a link"));
+    assert_eq!(fs::read_to_string(dir.join("precious")).unwrap(), "keep me");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_refusal_from_the_registry_carries_no_terminal_escape() {
+    let shown = refused("publish", 409, "\u{1b}]52;c;aGk=\u{7}taken\n");
+    assert!(shown.starts_with("publish failed (HTTP 409): "), "{}", shown);
+    assert!(!shown.chars().any(char::is_control), "{:?}", shown);
 }

@@ -1,17 +1,16 @@
 # SYNX — native Dart parser
 
 `parsers/dart` is the **native** SYNX parser for Dart and Flutter, written in
-pure Dart 3. No FFI, no platform-specific code. Mirrors the canonical Rust
+pure Dart 3. Nothing to build or bundle: `dart:ffi` is used for one call of the
+operating system, the number of names a `.synx.lock` has. Mirrors the canonical Rust
 engine 1:1 (parse / `!active` / `.synxb` / canonical JSON / diff / format /
 `!tool`).
 
 Targets:
 
-* **Flutter** mobile / desktop / web — drop-in dependency.
+* **Flutter** mobile / desktop — drop-in dependency.
 * **Dart server / CLI** — `dart:io` available, all features work.
-* **Web** — every feature except `.synxb` compile/decompile (which uses
-  `dart:io` `ZLibCodec`). Use `synx.compile/decompile` on the server side and
-  ship pre-compiled bytes to the browser.
+* **Web** — not supported: the package does not compile to JavaScript.
 
 | Property | Value |
 |---|---|
@@ -125,9 +124,8 @@ parsers/dart/
 * **`:signing`** — Ed25519 signature verification not ported.
 * `:vision` / `:audio` are passthrough envelopes; consumers attach media
   bytes outside the parser.
-* **Web `.synxb`** — `ZLibCodec` lives in `dart:io`, not in `dart:html`. On
-  the web, parse / engine / JSON / format / diff all work; compile/decompile
-  raise a missing-library error at runtime.
+* **The web** — the package does not compile to JavaScript: the engine counts
+  in 64-bit integers and reads files through `dart:io`.
 
 ## Wire compatibility
 

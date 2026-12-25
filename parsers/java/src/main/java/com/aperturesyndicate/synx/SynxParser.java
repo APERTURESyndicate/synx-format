@@ -25,6 +25,13 @@ public final class SynxParser {
     public static final int MAX_INCLUDES         = 4096;
     public static final int MAX_ENUM_PARTS       = 4096;
     public static final int MAX_MARKER_SEGMENTS  = 512;
+    /**
+     * Most bytes of metadata paths one active document files declarations under.
+     *
+     * <p>safety: every object with declarations keeps its whole path, so one 1 MiB key above a
+     * thousand marked groups asked for a gigabyte.
+     */
+    private static final long MAX_METADATA_PATH_BYTES = 4L * MAX_INPUT_BYTES;
 
     /**
      * Drops one leading U+FEFF (SYNX §2.1) and truncates to the longest prefix of at most
@@ -97,9 +104,12 @@ public final class SynxParser {
         final String key;
         final int stackIdx;
         final SynxObject parent;
+        /** The key is under {@code :secret}. */
+        final boolean secret;
 
-        ListState(int indent, String key, int stackIdx, SynxObject parent) {
+        ListState(int indent, String key, int stackIdx, SynxObject parent, boolean secret) {
             this.indent = indent; this.key = key; this.stackIdx = stackIdx; this.parent = parent;
+            this.secret = secret;
         }
     }
 
@@ -118,6 +128,8 @@ public final class SynxParser {
         final List<Frame> stack = new ArrayList<>(16);
         String metaPath = "";
         boolean metaPathValid;
+        /** UTF-8 length of {@link #metaPath}, or -1; and of all paths ever filed. */
+        long metaPathBytes = -1, pathBytes;
 
         Parser(String text) { this.text = text; }
 
@@ -129,6 +141,7 @@ public final class SynxParser {
         String currentPath() {
             if (metaPathValid) return metaPath;
             metaPathValid = true;
+            metaPathBytes = -1;
             if (stack.size() <= 1) return metaPath = "";
             int[] chain = new int[MAX_NESTING_DEPTH + 1];
             int n = 0;
@@ -145,6 +158,30 @@ public final class SynxParser {
                 if (f.kind == Frame.LIST_ITEM) sb.append(".#").append(f.itemIdx);
             }
             return metaPath = sb.toString();
+        }
+
+        /** perf: measured once per path, not once per marked key under a long one. */
+        private long currentPathBytes() {
+            String path = currentPath();
+            if (metaPathBytes < 0) metaPathBytes = utf8Len(path, 0, path.length());
+            return metaPathBytes;
+        }
+
+        /** Does a declaration at the current path still fit? */
+        boolean hasMetaRoom() {
+            return result.metadata.containsKey(currentPath()) || pathBytes + currentPathBytes() <= MAX_METADATA_PATH_BYTES;
+        }
+
+        /** Files {@code meta} for {@code key} under the current path. */
+        void declare(String key, SynxMeta meta) {
+            String path = currentPath();
+            Map<String, SynxMeta> level = result.metadata.get(path);
+            if (level == null) {
+                pathBytes += currentPathBytes();
+                level = new LinkedHashMap<>();
+                result.metadata.put(path, level);
+            }
+            level.put(key, meta);
         }
 
         void run() {
@@ -303,11 +340,37 @@ public final class SynxParser {
                                 // away: `- token:secret abc` stayed in the clear and
                                 // `- host:env H` kept the variable's name.
                                 if (headMeta != null) {
-                                    r.metadata.computeIfAbsent(currentPath(), k -> new LinkedHashMap<>()).put(pl.key, headMeta);
+                                    if (!hasMetaRoom()) {
+                                        // Over the budget: the item goes with its
+                                        // declarations, not without them.
+                                        pop();
+                                        arr.values().remove(itemIdx);
+                                        r.truncated = true;
+                                        break;
+                                    }
+                                    declare(pl.key, headMeta);
                                 }
                             }
                         } else {
+                            ParsedLine secret = r.mode == SynxMode.ACTIVE ? secretItem(valStr) : null;
+                            int itemIdx = arr.values().size();
                             arr.values().add(castValue(valStr));
+                            if (secret != null) {
+                                push(new Frame(indent, Frame.LIST_ITEM, list.key, itemIdx, list.stackIdx, null));
+                                if (!hasMetaRoom()) {
+                                    pop();
+                                    arr.values().remove(itemIdx);
+                                    r.truncated = true;
+                                    break;
+                                }
+                                SynxMeta meta = new SynxMeta();
+                                meta.markers = new ArrayList<>(secret.markers);
+                                meta.args = secret.markerArgs;
+                                meta.typeHint = secret.typeHint;
+                                meta.constraints = secret.constraints;
+                                declare(secret.key, meta);
+                                pop();
+                            }
                         }
                         continue;
                     }
@@ -338,6 +401,26 @@ public final class SynxParser {
                 int parentIdx = stack.size() - 1;
                 SynxObject parent = stack.get(parentIdx).obj;
 
+                // spec: a list holds its `- ` lines; a key line under its key goes to the
+                // object the list is in.
+                // safety: under `keys:secret:geo` / `  US abc` that printed what the marker
+                // was written over. The key goes where it always did and takes the
+                // `:secret` with it.
+                boolean underSecret = false;
+                if (r.mode == SynxMode.ACTIVE) {
+                    for (ListState list : lists) {
+                        underSecret |= list.secret && list.indent < indent && list.stackIdx == parentIdx;
+                    }
+                }
+                boolean declares = underSecret || r.mode == SynxMode.ACTIVE
+                    && (!pl.markers.isEmpty() || pl.constraints != null || pl.typeHint != null);
+                // The budget is asked before the line changes anything, so a document cut
+                // here ends on a whole line.
+                if (declares && !hasMetaRoom()) {
+                    r.truncated = true;
+                    break;
+                }
+
                 // A key that replaces an object or list replaces its declarations too.
                 if (r.mode == SynxMode.ACTIVE && !r.metadata.isEmpty()) {
                     SynxValue old = parent.get(pl.key);
@@ -352,14 +435,15 @@ public final class SynxParser {
                     }
                 }
 
-                if (r.mode == SynxMode.ACTIVE
-                        && (!pl.markers.isEmpty() || pl.constraints != null || pl.typeHint != null)) {
+                if (declares) {
                     SynxMeta meta = new SynxMeta();
                     meta.markers = new ArrayList<>(pl.markers);
                     meta.args = pl.markerArgs;
                     meta.typeHint = pl.typeHint;
                     meta.constraints = pl.constraints;
-                    r.metadata.computeIfAbsent(currentPath(), k -> new LinkedHashMap<>()).put(pl.key, meta);
+                    // First, where no marker takes it for an argument.
+                    if (underSecret && !meta.isSecret()) meta.markers.add(0, "secret");
+                    declare(pl.key, meta);
                 }
 
                 boolean isBlock = pl.value.equals("|") || pl.value.equals("|+");
@@ -376,12 +460,14 @@ public final class SynxParser {
                     block = new BlockState(indent, pl.key, parent, pl.value.equals("|+"));
                 } else if (isListMarker && pl.value.isEmpty()) {
                     parent.set(pl.key, SynxValue.ofArray());
-                    lists.add(new ListState(indent, pl.key, parentIdx, parent));
+                    lists.add(new ListState(indent, pl.key, parentIdx, parent,
+                        pl.markers.stream().anyMatch(SynxMeta::namesSecret)));
                 } else if (pl.value.isEmpty()) {
                     int[] peek = nextContentLine(text, pos);
                     if (peek != null && trim(text.substring(peek[0], peek[1])).startsWith("- ")) {
                         parent.set(pl.key, SynxValue.ofArray());
-                        lists.add(new ListState(indent, pl.key, parentIdx, parent));
+                        lists.add(new ListState(indent, pl.key, parentIdx, parent,
+                        pl.markers.stream().anyMatch(SynxMeta::namesSecret)));
                         continue;
                     }
                     SynxObject child = new SynxObject();
@@ -782,6 +868,29 @@ public final class SynxParser {
     }
 
     // ─── text helpers ───────────────────────────────────────────────────────
+
+    /**
+     * The declaration of a list item that is a text, {@code - token:secret hunter2} with
+     * nothing nested in it, when it asks for the text to be hidden; else null.
+     *
+     * <p>spec: such an item is a text and no key (§8.5), so its markers do nothing.
+     * safety: {@code :secret} in it is still a request not to print what follows. It is
+     * recorded, and the engine masks the item. A text in quotes is one whatever it says; a
+     * name alone ({@code - admin:secret}) has nothing to hide.
+     */
+    static ParsedLine secretItem(String text) {
+        if (!text.contains(":secret")) return null;
+        char first = text.charAt(0);
+        if (text.length() >= 2 && (first == '"' || first == '\'') && text.charAt(text.length() - 1) == first) {
+            // The first quote closing where the markers begin quotes the name, not the line.
+            int end = text.indexOf(first, 1);
+            if (end + 1 >= text.length() || ":([".indexOf(text.charAt(end + 1)) < 0) return null;
+        }
+        ParsedLine line = parseLine(text);
+        if (line == null) return null;
+        boolean holds = !line.value.isEmpty() || !line.markerArgs.isEmpty() || line.markers.contains("default");
+        return holds && line.markers.stream().anyMatch(SynxMeta::namesSecret) ? line : null;
+    }
 
     static boolean isReservedJsKey(String key) {
         return key.equals("__proto__") || key.equals("constructor") || key.equals("prototype");

@@ -7,18 +7,32 @@
 
     <groupId>com.aperturesyndicate</groupId>
     <artifactId>synx</artifactId>
-    <version>3.8.1</version>
+    <version>3.8.2</version>
     <packaging>jar</packaging>
 
     <name>SYNX</name>
-    <description>Native Java parser for SYNX (Active Data Format). Parity with synx-core 3.8.1.</description>
+    <description>Native Java parser for SYNX (Active Data Format). Parity with synx-core 3.8.2.</description>
     <url>https://synx.aperturesyndicate.com</url>
 
     <licenses>
         <license>
             <name>MIT</name>
+            <url>https://github.com/APERTURESyndicate/synx-format/blob/main/LICENSE</url>
         </license>
     </licenses>
+
+    <developers>
+        <developer>
+            <name>APERTURESyndicate</name>
+            <email>support@aperturesyndicate.com</email>
+            <organization>APERTURESyndicate</organization>
+        </developer>
+    </developers>
+
+    <scm>
+        <connection>scm:git:https://github.com/APERTURESyndicate/synx-format.git</connection>
+        <url>https://github.com/APERTURESyndicate/synx-format/tree/main/parsers/java</url>
+    </scm>
 
     <properties>
         <maven.compiler.source>17</maven.compiler.source>
@@ -37,6 +51,15 @@
     </dependencies>
 
     <build>
+        <resources>
+            <resource>
+                <directory>${project.basedir}/../..</directory>
+                <targetPath>META-INF</targetPath>
+                <includes>
+                    <include>LICENSE</include>
+                </includes>
+            </resource>
+        </resources>
         <plugins>
             <plugin>
                 <artifactId>maven-compiler-plugin</artifactId>

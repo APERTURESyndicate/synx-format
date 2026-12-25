@@ -312,6 +312,39 @@ struct Frame {
 };
 
 constexpr size_t kIndexThreshold = 16;
+// safety: every object with declarations keeps its whole path, so one 1 MiB key
+// above a thousand marked groups asked for a gigabyte.
+constexpr size_t kMaxMetadataPathBytes = 4 * kMaxSynxInputBytes;
+
+/// The declaration of a list item that is a text, `- token:secret hunter2`
+/// with nothing nested in it, when it asks for the text to be hidden.
+///
+/// spec: such an item is a text and no key (§8.5), so its markers do nothing.
+/// safety: `:secret` in it is still a request not to print what follows. It is
+/// recorded and the engine masks the item. A text in quotes is one whatever it
+/// says; a name alone (`- admin:secret`) has nothing to hide.
+std::optional<std::pair<std::string_view, Meta>> secret_item(std::string_view text) {
+    if (text.find(":secret") == std::string_view::npos) return std::nullopt;
+    if (text.size() >= 2 && (text.front() == '"' || text.front() == '\'') && text.back() == text.front()) {
+        // `'token':secret 'hunter2'`: the first quote is closed where the
+        // markers begin, so the whole is not one text in quotes.
+        const size_t end = text.find(text.front(), 1);
+        if (end + 1 >= text.size() || std::string_view(":([").find(text[end + 1]) == std::string_view::npos) return std::nullopt;
+    }
+    ParsedLine p;
+    if (!parse_line(text, p)) return std::nullopt;
+    bool holds = !p.value.empty() || !p.marker_args.empty();
+    Meta meta;
+    for (std::string_view mk : p.markers) {
+        holds = holds || mk == "default";
+        meta.markers.emplace_back(mk);
+    }
+    meta.args = std::move(p.marker_args);
+    if (p.type_hint) meta.type_hint = std::string(*p.type_hint);
+    meta.constraints = std::move(p.constraints);
+    if (!holds || !meta.is_secret()) return std::nullopt;
+    return std::make_pair(p.key, std::move(meta));
+}
 
 /// Position of `key` in `obj`, or npos.
 size_t find_key(Object& obj, KeyIndex& idx, std::string_view key) {
@@ -341,7 +374,16 @@ struct ListState {
     int indent;
     std::string_view key;
     size_t stack_idx;
+    // The key is under `:secret`.
+    bool secret;
 };
+
+bool has_secret(const ParsedLine& p) noexcept {
+    for (std::string_view m : p.markers) {
+        if (names_secret(m)) return true;
+    }
+    return false;
+}
 
 class Parser {
 public:
@@ -448,6 +490,19 @@ private:
         return meta_path_;
     }
 
+    // Does a declaration at the current path still fit the budget?
+    bool has_meta_room() {
+        const std::string& path = meta_path();
+        return r_.metadata.contains(path) || path_bytes_ + path.size() <= kMaxMetadataPathBytes;
+    }
+
+    // File `meta` for `key` under the current path.
+    void declare(std::string_view key, Meta meta) {
+        const std::string& path = meta_path();
+        if (!r_.metadata.contains(path)) path_bytes_ += path.size();
+        r_.metadata[path].insert_or_assign(std::string(key), std::move(meta));
+    }
+
     // The first line at or after byte `from` that is content — not blank, not
     // a comment, not inside a `###` block — CR excluded.
     //
@@ -486,6 +541,10 @@ private:
     Object* cache_obj_ = nullptr;
     std::string meta_path_;
     bool meta_path_valid_ = false;
+    // Bytes of the metadata paths ever filed (see kMaxMetadataPathBytes).
+    size_t path_bytes_ = 0;
+    // The budget ran out: nothing further is read.
+    bool stop_ = false;
     std::optional<BlockState> block_;
     // Open lists, outermost first.
     //
@@ -554,22 +613,73 @@ void Parser::handle_list_item(std::string_view t, int indent, size_t pos) {
         }
         size_t item_idx = arr->size();
         arr->push_back(Value::make_object(std::move(item)));
-        if (stack_.size() < kMaxParseNestingDepth) {
+        const bool stays = stack_.size() < kMaxParseNestingDepth;
+        if (stays || head_declares) {
             push_frame(Frame{indent, FrameKind::ListItem, list_key, item_idx, list_stack_idx, {}});
             // spec: the key on the `- ` line is a key line like the ones under
             // it. Its markers and constraints were read and thrown away:
             // `- token:secret abc` stayed in the clear and `- host:env H` kept
             // the variable's name.
-            if (head_declares) r_.metadata[meta_path()].insert_or_assign(std::string(head_key), std::move(head_meta));
+            if (head_declares) {
+                if (!has_meta_room()) {
+                    // Over the budget: the item goes with its declarations, not
+                    // without them.
+                    pop_frame();
+                    Object* owner = navigate(list_stack_idx);
+                    if (owner) (*owner)[at].value.as_array_mut()->pop_back();
+                    r_.truncated = true;
+                    stop_ = true;
+                    return;
+                }
+                declare(head_key, std::move(head_meta));
+            }
+            // why: only an item that lines are nested in stays open.
+            if (!stays) pop_frame();
         }
     } else {
+        std::optional<std::pair<std::string_view, Meta>> secret;
+        if (r_.mode == Mode::Active) secret = secret_item(val_str);
+        const size_t item_idx = arr->size();
         arr->push_back(cast_value(val_str));
+        if (secret) {
+            // why: the declaration is filed under the item's own path.
+            push_frame(Frame{indent, FrameKind::ListItem, list_key, item_idx, list_stack_idx, {}});
+            const bool room = has_meta_room();
+            if (room) declare(secret->first, std::move(secret->second));
+            pop_frame();
+            if (!room) {
+                Object* owner = navigate(list_stack_idx);
+                if (owner) (*owner)[at].value.as_array_mut()->pop_back();
+                r_.truncated = true;
+                stop_ = true;
+            }
+        }
     }
 }
 
 void Parser::handle_key_line(ParsedLine& p, int indent, size_t pos) {
     while (stack_.size() > 1 && stack_.back().indent >= indent) pop_frame();
     const size_t parent_idx = stack_.size() - 1;
+
+    // spec: a list holds its `- ` lines; a key line under its key goes to the
+    // object the list is in.
+    // safety: under `keys:secret:geo` / `  US abc` that printed what the marker
+    // was written over. The key goes where it always did and takes the
+    // `:secret` with it.
+    bool under_secret = false;
+    for (const ListState& l : lists_) {
+        under_secret = under_secret || (l.secret && l.indent < indent && l.stack_idx == parent_idx);
+    }
+    under_secret = under_secret && r_.mode == Mode::Active;
+    const bool declares = under_secret
+                          || (r_.mode == Mode::Active && (!p.markers.empty() || p.constraints || p.type_hint));
+    // The budget is asked before the line changes anything, so a document cut
+    // here ends on a whole line.
+    if (declares && !has_meta_room()) {
+        r_.truncated = true;
+        stop_ = true;
+        return;
+    }
 
     // A key that replaces an object or a list replaces its declarations too.
     if (r_.mode == Mode::Active && !r_.metadata.empty()) {
@@ -594,14 +704,16 @@ void Parser::handle_key_line(ParsedLine& p, int indent, size_t pos) {
         }
     }
 
-    if (r_.mode == Mode::Active && (!p.markers.empty() || p.constraints || p.type_hint)) {
+    if (declares) {
         Meta m;
         m.markers.reserve(p.markers.size());
         for (std::string_view mk : p.markers) m.markers.emplace_back(mk);
         m.args = std::move(p.marker_args);
         if (p.type_hint) m.type_hint = std::string(*p.type_hint);
         m.constraints = std::move(p.constraints);
-        r_.metadata[meta_path()].insert_or_assign(std::string(p.key), std::move(m));
+        // First, where no marker takes it for an argument.
+        if (under_secret && !m.is_secret()) m.markers.insert(m.markers.begin(), "secret");
+        declare(p.key, std::move(m));
     }
 
     const bool is_block = p.value == "|" || p.value == "|+";
@@ -619,12 +731,12 @@ void Parser::handle_key_line(ParsedLine& p, int indent, size_t pos) {
     } else if (is_list_marker && p.value.empty()) {
         // The key exists even when the list stays empty.
         insert_value(parent_idx, p.key, Value::make_array());
-        lists_.push_back(ListState{indent, p.key, parent_idx});
+        lists_.push_back(ListState{indent, p.key, parent_idx, has_secret(p)});
     } else if (p.value.empty()) {
         std::string_view peek;
         if (next_content_line(pos, peek) && starts_with(trim_view(peek), "- ")) {
             insert_value(parent_idx, p.key, Value::make_array());
-            lists_.push_back(ListState{indent, p.key, parent_idx});
+            lists_.push_back(ListState{indent, p.key, parent_idx, has_secret(p)});
             return;
         }
         insert_value(parent_idx, p.key, Value::make_object());
@@ -645,7 +757,7 @@ void Parser::run() {
     ParsedLine parsed;
     const size_t total = text_.size();
     size_t pos = 0;
-    while (pos <= total) {
+    while (pos <= total && !stop_) {
         const size_t start = pos;
         const void* hit = start < total ? std::memchr(text_.data() + start, '\n', total - start) : nullptr;
         const size_t nl = hit ? static_cast<size_t>(static_cast<const char*>(hit) - text_.data()) : total;

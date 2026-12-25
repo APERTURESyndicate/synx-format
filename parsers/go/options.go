@@ -21,6 +21,9 @@ type Options struct {
 	MarkerFns       map[string]MarkerFn
 	// IncludeDepth is internal; do not set manually.
 	IncludeDepth int
+	// inSecret: the document is included under `:secret`, so every value in it
+	// is one.
+	inSecret bool
 	// shared is the state of the top-level Resolve this one runs under.
 	shared *resolveShared
 }

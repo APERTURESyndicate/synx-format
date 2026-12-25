@@ -1,9 +1,12 @@
 package synx
 
-import "strings"
+import (
+	"errors"
+	"strings"
+)
 
 // Version is the SYNX release this port implements.
-const Version = "3.8.1"
+const Version = "3.8.2"
 
 // ParseRoot is sugar for `Parse(text)` returning only the top-level object.
 // Static mode only — call ParseActive to resolve `!active` markers.
@@ -63,10 +66,17 @@ func CompileText(text string, resolved bool) ([]byte, error) {
 }
 
 // DecompileToText is the convenience wrapper: bytes → ParseResult → SYNX text.
+// A resolved file is written as the static document it now is.
 func DecompileToText(bytes []byte) (string, error) {
 	pr, err := Decompile(bytes)
 	if err != nil {
 		return "", err
+	}
+	// safety: the compiler writes no other root. A root that was a string came
+	// back as that string — a document of its author's choosing, `!active` and
+	// `!include` lines included.
+	if _, ok := pr.Root.(ObjectValue); !ok {
+		return "", errors.New("the root of this .synxb file is not an object; it has no text form")
 	}
 	var sb strings.Builder
 	if pr.Tool {
@@ -78,7 +88,8 @@ func DecompileToText(bytes []byte) (string, error) {
 	if pr.Llm {
 		sb.WriteString("!llm\n")
 	}
-	if pr.Mode == ModeActive {
+	// Resolved values are final: `!active` would interpolate their braces again.
+	if pr.Mode == ModeActive && bytes[6]&flagResolved == 0 {
 		sb.WriteString("!active\n")
 	}
 	if pr.Locked {

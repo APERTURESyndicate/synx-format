@@ -16,7 +16,8 @@ export function createInlayHintsProvider(): vscode.Disposable {
       // Build a variable map from all numeric keys
       const vars: Record<string, number> = {};
       for (const [key, node] of parsed.keyMap) {
-        if (typeof node.value === 'number') {
+        // a hint computed from a secret would show it
+        if (!node.secret && typeof node.value === 'number') {
           vars[key] = node.value;
           // Also add short name (last segment)
           const short = key.split('.').pop();
@@ -28,7 +29,7 @@ export function createInlayHintsProvider(): vscode.Disposable {
 
       for (const node of parsed.allNodes) {
         if (node.line < range.start.line || node.line > range.end.line) continue;
-        if (!node.markers.includes('calc') || !node.rawValue) continue;
+        if (node.secret || !node.markers.includes('calc') || !node.rawValue) continue;
 
         const result = safeCalc(node.rawValue.trim(), vars);
         if (result !== null && result !== undefined && !isNaN(result)) {

@@ -27,6 +27,8 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// SYNX commands — delegates to the synx CLI
+    // why: `--help` after `synx` is a question for synx.
+    #[command(disable_help_flag = true)]
     Synx {
         /// Arguments to pass to synx
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -250,7 +252,18 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::credentials_toml;
+    use super::{credentials_toml, Cli, Commands};
+    use clap::Parser;
+
+    #[test]
+    fn help_and_version_after_synx_go_to_synx() {
+        for flag in ["--help", "-h", "--version"] {
+            match Cli::try_parse_from(["as", "synx", flag]).map(|cli| cli.command) {
+                Ok(Commands::Synx { args }) => assert_eq!(args, [flag]),
+                _ => panic!("{flag} was not passed on"),
+            }
+        }
+    }
 
     fn section(text: &str) -> toml::Table {
         let table: toml::Table = text.parse().expect("valid TOML");

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use crate::calc::safe_calc;
+use crate::own_file;
 use crate::parser;
 use crate::rng;
 use crate::value::*;
@@ -27,20 +28,21 @@ const MAX_RESOLVE_DEPTH: usize = 512;
 const MAX_ENGINE_SCRATCH_STRING: usize = 4 * 1024 * 1024;
 
 /// Validate that `full` path stays within the `base` directory (jail).
-/// Returns `Ok(canonical)` or an `Err` describing the violation.
-fn jail_path(base: &str, file_path: &str) -> Result<std::path::PathBuf, String> {
+/// Returns `Ok(canonical)` or an `Err` describing the violation, the path in
+/// it being `shown` ([`path_to_show`]).
+fn jail_path(base: &str, file_path: &str, shown: &str) -> Result<std::path::PathBuf, String> {
     // Always check leading "/" or "\" first so the message is portable:
     // POSIX absolute paths and Windows rooted paths both produce the same
     // "rooted paths are not allowed" string.
     if let Some(first) = file_path.chars().next() {
         if first == '/' || first == '\\' {
-            return Err(format!("SECURITY: rooted paths are not allowed: '{}'", file_path));
+            return Err(format!("SECURITY: rooted paths are not allowed: '{}'", shown));
         }
     }
     // Block any other absolute paths (Windows drive letters, UNC, etc.).
     let fp = std::path::Path::new(file_path);
     if fp.is_absolute() {
-        return Err(format!("SECURITY: absolute paths are not allowed: '{}'", file_path));
+        return Err(format!("SECURITY: absolute paths are not allowed: '{}'", shown));
     }
 
     // safety: a bare file name gives an empty parent directory; `""` does not
@@ -60,25 +62,25 @@ fn jail_path(base: &str, file_path: &str) -> Result<std::path::PathBuf, String> 
             // Judged by the path as the document wrote it: the joined path
             // differs by platform (Windows folds `..` into a canonical base).
             if file_path.split(['/', '\\']).any(|seg| seg == "..") {
-                return Err(format!("SECURITY: path traversal detected: '{}'", file_path));
+                return Err(format!("SECURITY: path traversal detected: '{}'", shown));
             }
             // Without canonicalisation we cannot prove containment; only
             // accept if the un-canonicalised join still starts with the base.
             if !full.starts_with(&base_canonical) {
-                return Err(format!("SECURITY: path escapes base directory: '{}'", file_path));
+                return Err(format!("SECURITY: path escapes base directory: '{}'", shown));
             }
             return Ok(full);
         }
     };
     if !full_canonical.starts_with(&base_canonical) {
-        return Err(format!("SECURITY: path escapes base directory: '{}'", file_path));
+        return Err(format!("SECURITY: path escapes base directory: '{}'", shown));
     }
     Ok(full_canonical)
 }
 
 /// Whether `path` names something inside its base directory: relative, with
-/// no root, drive or `..` segment. Judged by its text, so a package directory
-/// that is itself a symlink (a linked local package) keeps working.
+/// no root, drive or `..` segment. Judged by its text; where links lead is
+/// [`PackageJail`]'s business.
 ///
 /// safety: `!use` joined the package name and the manifest's `main` / `wasm`
 /// onto the packages directory as written, so `!use @a/../../secret` read
@@ -93,7 +95,7 @@ fn is_contained_relative(path: &str) -> bool {
     {
         return false;
     }
-    path.split(|c| c == '/' || c == '\\').all(|seg| seg != "..")
+    path.split(['/', '\\']).all(|seg| seg != "..")
 }
 
 /// Most included documents one top-level resolve may read and resolve.
@@ -121,6 +123,15 @@ const MAX_RESOLVE_EXPANSION_BYTES: usize = 64 * 1024 * 1024;
 /// What one copied value costs against `MAX_RESOLVE_EXPANSION_BYTES`, text
 /// aside: its slot in the object, the key's slot and their bookkeeping.
 const VALUE_COST: usize = 128;
+
+/// Most work the marker modules of one top-level resolve may do, in units of
+/// fuel: a billion of them are about a second.
+///
+/// safety: a module's fuel is limited for one call, and a document calls it
+/// from as many keys as it likes — a hundred thousand keys on a marker that
+/// never answers, a megabyte of text, ran for a quarter of an hour.
+#[cfg(feature = "wasm")]
+const MAX_RESOLVE_FUEL: u64 = 10_000_000_000;
 
 /// The prefixes of the strings the engine leaves in place of a value it
 /// could not produce.
@@ -173,8 +184,8 @@ struct LockFile {
     open_line: bool,
     /// Open for appending once this resolve has a value of its own to record.
     writer: Option<std::fs::File>,
-    /// The path is a link, a folder or anything else that is not a plain
-    /// file: it is left alone.
+    /// The path is a link, a folder, a file with a second name elsewhere or
+    /// anything else that is not a plain file: it is left alone.
     foreign: bool,
 }
 
@@ -185,19 +196,26 @@ impl LockFile {
         // link — a cloned repository can carry one — led out of that folder:
         // `:once` appended `<key> <value>` lines, the key chosen by the
         // document, to whatever file the link named, and read that file's
-        // lines back as values. A lock that is not a plain file of its own
-        // is neither read nor written; the values of this resolve are then
-        // kept in memory only, as `resolve_read_only` keeps them.
-        let foreign = match std::fs::symlink_metadata(path) {
-            Ok(meta) => !meta.file_type().is_file(),
-            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        // lines back as values. A hard link is the same file under a second
+        // name and leads out just as well. A lock that is not a plain file
+        // of its own is neither read nor written; the values of this resolve
+        // are then kept in memory only, as `resolve_read_only` keeps them.
+        let mut lock = LockFile {
+            path: path.to_path_buf(),
+            values: HashMap::new(),
+            seen: 0,
+            open_line: false,
+            writer: None,
+            foreign: false,
         };
-        let mut lock =
-            LockFile { path: path.to_path_buf(), values: HashMap::new(), seen: 0, open_line: false, writer: None, foreign };
-        if !foreign {
-            if let Ok(mut file) = std::fs::File::open(path) {
-                lock.read_from(&mut file);
-            }
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => match own_file::open(path, std::fs::OpenOptions::new().read(true), false) {
+                Ok(Some(mut file)) => lock.read_from(&mut file),
+                Ok(None) => lock.foreign = true,
+                // Held by someone for now; `record` opens it again.
+                Err(_) => {}
+            },
+            Err(e) => lock.foreign = e.kind() != std::io::ErrorKind::NotFound,
         }
         lock
     }
@@ -226,7 +244,12 @@ impl LockFile {
         use std::io::Write;
         if !read_only && !self.foreign {
             if self.writer.is_none() {
-                self.writer = std::fs::OpenOptions::new().read(true).append(true).create(true).open(&self.path).ok();
+                // Judged again: this is another opening of the path, and the
+                // one that writes.
+                match own_file::open(&self.path, std::fs::OpenOptions::new().read(true).append(true), true) {
+                    Ok(None) => self.foreign = true,
+                    opened => self.writer = opened.ok().flatten(),
+                }
             }
             if let Some(mut file) = self.writer.take() {
                 // What others appended since the last read comes first.
@@ -262,6 +285,9 @@ struct ResolveState {
     read_bytes: usize,
     /// Bytes added so far (see `MAX_RESOLVE_EXPANSION_BYTES`).
     expansion: usize,
+    /// Fuel the marker modules have burnt so far.
+    #[cfg(feature = "wasm")]
+    fuel: u64,
     /// Lock files `:once` has touched.
     locks: Vec<LockFile>,
     /// The outermost resolve may not write to disk.
@@ -285,6 +311,10 @@ impl ResolveScope {
                 s.reads = 0;
                 s.read_bytes = 0;
                 s.expansion = 0;
+                #[cfg(feature = "wasm")]
+                {
+                    s.fuel = 0;
+                }
                 s.locks.clear();
                 s.read_only = read_only;
             }
@@ -428,17 +458,42 @@ fn value_cost_within(value: &Value, room: usize) -> Option<(usize, usize)> {
 /// the depth is a `LIMIT_ERR`, and after it every copy is — it used to be
 /// measured whole to report `NESTING_ERR` if it was also too deep.
 fn budgeted_copy(value: &Value, depth: usize) -> Value {
+    match charge_value(value, depth) {
+        Ok(()) => value.clone(),
+        Err(e) => Value::String(e.to_string()),
+    }
+}
+
+/// Take room for `value` at `depth` out of the budget, or say which error
+/// goes there instead.
+fn charge_value(value: &Value, depth: usize) -> Result<(), &'static str> {
     let Some((cost, nesting)) = value_cost_within(value, expansion_room()) else {
         charge_expansion(usize::MAX);
-        return Value::String(LIMIT_ERR.to_string());
+        return Err(LIMIT_ERR);
     };
     if depth.saturating_add(nesting) >= MAX_RESOLVE_DEPTH {
-        return Value::String(NESTING_ERR.to_string());
+        return Err(NESTING_ERR);
     }
     if !charge_expansion(cost) {
-        return Value::String(LIMIT_ERR.to_string());
+        return Err(LIMIT_ERR);
     }
-    value.clone()
+    Ok(())
+}
+
+/// Let marker modules work on what is left of the fuel, and count what they
+/// burnt; `None` when nothing is left.
+#[cfg(feature = "wasm")]
+fn metered<T>(work: impl FnOnce(u64) -> (T, u64)) -> Option<T> {
+    let left = RESOLVE_STATE.with(|s| MAX_RESOLVE_FUEL.saturating_sub(s.borrow().fuel));
+    if left == 0 {
+        return None;
+    }
+    let (out, burnt) = work(left);
+    RESOLVE_STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.fuel = s.fuel.saturating_add(burnt);
+    });
+    Some(out)
 }
 
 /// Held while an included file resolves; leaving the scope closes it.
@@ -478,25 +533,33 @@ fn include_enter(full: &std::path::Path, shown: &str) -> Result<IncludeGuard, St
 /// size against `MAX_RESOLVE_READ_BYTES`. `shown` is the path as the document
 /// wrote it, for the error text.
 fn read_budgeted(full: &std::path::Path, shown: &str) -> Result<String, String> {
-    let size = std::fs::metadata(full).map(|m| m.len()).unwrap_or(0);
-    let fits = RESOLVE_STATE.with(|s| {
-        let s = s.borrow();
-        (s.read_bytes as u64).saturating_add(size) <= MAX_RESOLVE_READ_BYTES as u64
-    });
-    if !fits {
-        return Err(format!("read budget ({} bytes) exceeded", MAX_RESOLVE_READ_BYTES));
+    String::from_utf8(read_bytes_budgeted(full, shown)?).map_err(|_| format!("file is not valid UTF-8: {}", shown))
+}
+
+fn read_bytes_budgeted(full: &std::path::Path, shown: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let over = || format!("read budget ({} bytes) exceeded", MAX_RESOLVE_READ_BYTES);
+    let room = RESOLVE_STATE.with(|s| MAX_RESOLVE_READ_BYTES.saturating_sub(s.borrow().read_bytes));
+    let meta = std::fs::metadata(full).map_err(|e| fmt_io_err(&e, shown))?;
+    if meta.len() > room as u64 {
+        return Err(over());
     }
     // A directory reads as "permission denied" on Windows and "is a
-    // directory" elsewhere; it is neither.
-    if full.is_dir() {
+    // directory" elsewhere; it is neither. A pipe never ends.
+    if !meta.is_file() {
         return Err(format!("not a file: {}", shown));
     }
-    let text = std::fs::read_to_string(full).map_err(|e| fmt_io_err(&e, shown))?;
-    RESOLVE_STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        s.read_bytes = s.read_bytes.saturating_add(text.len());
-    });
-    Ok(text)
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    // safety: no more than the budget has room for, whatever the size was
+    // a moment ago.
+    std::fs::File::open(full)
+        .and_then(|file| file.take(room as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| fmt_io_err(&e, shown))?;
+    if bytes.len() > room {
+        return Err(over());
+    }
+    RESOLVE_STATE.with(|s| s.borrow_mut().read_bytes += bytes.len());
+    Ok(bytes)
 }
 
 /// Check file size before reading.
@@ -542,17 +605,19 @@ fn has_marker(markers: &[String], name: &str) -> bool {
 /// Resolve all active-mode markers in a ParseResult.
 /// Returns the resolved root Value.
 pub fn resolve(result: &mut ParseResult, options: &Options) {
-    resolve_scoped(result, options, false);
+    resolve_scoped(result, options, false, false);
 }
 
 /// [`resolve`] for a document the host does not trust with its disk: nothing
 /// is written. `:once` returns the value `.synx.lock` already holds, or a new
 /// one that is not recorded.
 pub fn resolve_read_only(result: &mut ParseResult, options: &Options) {
-    resolve_scoped(result, options, true);
+    resolve_scoped(result, options, true, false);
 }
 
-fn resolve_scoped(result: &mut ParseResult, options: &Options, read_only: bool) {
+/// `in_secret`: the document is included under `:secret`, so every value in
+/// it is one.
+fn resolve_scoped(result: &mut ParseResult, options: &Options, read_only: bool, in_secret: bool) {
     if result.mode != Mode::Active {
         return;
     }
@@ -567,6 +632,7 @@ fn resolve_scoped(result: &mut ParseResult, options: &Options, read_only: bool) 
     let packages_map = load_packages(
         &use_directives,
         options,
+        in_secret,
         #[cfg(feature = "wasm")]
         &mut wasm_runtime,
     );
@@ -586,7 +652,7 @@ fn resolve_scoped(result: &mut ParseResult, options: &Options, read_only: bool) 
     };
 
     // ── Load !include files ──
-    let mut includes_map = load_includes(&includes_directives, options);
+    let mut includes_map = load_includes(&includes_directives, options, in_secret);
     // Root `:include` keys the pre-pass below already resolved, as
     // `[path, root]`; kept apart from `includes_map`, whose size and first
     // value `{key:include}` reads.
@@ -625,7 +691,7 @@ fn resolve_scoped(result: &mut ParseResult, options: &Options, read_only: bool) 
                 _ => continue,
             };
             let base = options.base_path.as_deref().unwrap_or(".");
-            let full = match jail_path(base, &path) {
+            let full = match jail_path(base, &path, &path) {
                 Ok(p) => p,
                 Err(_) => continue,
             };
@@ -638,6 +704,7 @@ fn resolve_scoped(result: &mut ParseResult, options: &Options, read_only: bool) 
                 Ok(t) => t,
                 Err(_) => continue,
             };
+            let secret = in_secret || meta.is_secret();
             let mut included = parser::parse(&text);
             if included.mode == Mode::Active {
                 let mut child_opts = options.clone();
@@ -645,7 +712,7 @@ fn resolve_scoped(result: &mut ParseResult, options: &Options, read_only: bool) 
                 if let Some(parent) = full.parent() {
                     child_opts.base_path = Some(parent.to_string_lossy().into_owned());
                 }
-                resolve(&mut included, &child_opts);
+                resolve_scoped(&mut included, &child_opts, false, secret);
             }
             // perf: the `:include` marker of this key takes this result instead
             // of reading and resolving the file again. Each level resolved it
@@ -654,7 +721,7 @@ fn resolve_scoped(result: &mut ParseResult, options: &Options, read_only: bool) 
             // masked like the one the key itself is given — `db:secret:include
             // creds.synx` / `x {password:db}` handed `x` the password.
             let mut named = included.root.clone();
-            if meta.markers.iter().any(|m| m == "secret") {
+            if secret {
                 mask_secret_value(&mut named);
             }
             preresolved.insert(
@@ -667,8 +734,8 @@ fn resolve_scoped(result: &mut ParseResult, options: &Options, read_only: bool) 
 
     // ── Merge packages into root before resolution ──
     if let Value::Object(ref mut root_map) = result.root {
-        for (alias, pkg_value) in &packages_map {
-            root_map.entry(alias.clone()).or_insert_with(|| pkg_value.clone());
+        for (alias, pkg_value) in packages_map {
+            root_map.entry(alias).or_insert(pkg_value);
         }
     }
 
@@ -703,16 +770,17 @@ fn resolve_scoped(result: &mut ParseResult, options: &Options, read_only: bool) 
     // back for the key's own turn (its subtree and its marker chain), and
     // what that produces is masked again.
     let mut secret_originals = SecretOriginals::default();
+    spread_item_secrets(&mut result.root, &mut metadata);
     mask_declared_secrets(&mut result.root, &metadata, &mut secret_originals);
 
     let calc_scope = CalcScope::of(&result.root);
     let mut path = String::new();
     let mut at: Vec<Step> = Vec::new();
-    resolve_value(&mut result.root, &mut at, options, &metadata, &mut path, &includes_map, &preresolved, &calc_scope, &mut secret_originals);
+    resolve_value(&mut result.root, &mut at, options, &metadata, &mut path, &includes_map, &preresolved, &calc_scope, &mut secret_originals, in_secret);
 
     // ── Validate field constraints, then types (global, by field name) ──
     // perf: one walk for both; per field the order is the same as two walks.
-    validate_fields(&mut result.root, &constraint_registry, &type_registry, &metadata);
+    validate_fields(&mut result.root, &constraint_registry, &type_registry, &metadata, in_secret);
 
     result.metadata = metadata;
     result.includes = includes_directives;
@@ -890,6 +958,9 @@ fn resolve_value(
     preresolved: &Map,
     calc_scope: &CalcScope,
     secret_originals: &mut SecretOriginals,
+    // The object lies in a group under `:secret`: every value in it is one,
+    // masked when the group's own turn comes.
+    in_secret: bool,
 ) {
     // One step per level: how deep the object being resolved sits.
     let depth = at.len();
@@ -924,6 +995,7 @@ fn resolve_value(
     for i in 0..len {
         // The key's value, with its secret back in place for its own turn;
         // for a group or a list `path` now names it.
+        let mut child_in_secret = in_secret;
         let holds = {
             let Some(map) = object_at_mut(root, at) else { return };
             match map.get_index_mut(i) {
@@ -931,6 +1003,7 @@ fn resolve_value(
                 Some((key, child)) => {
                     if let Some(original) = originals_here.as_mut().and_then(|o| o.swap_remove(key.as_str())) {
                         *child = original;
+                        child_in_secret = true;
                         if matches!(child, Value::Object(_) | Value::Array(_)) {
                             // Secrets nested in it stay masked until their own turn.
                             if base_len > 0 {
@@ -959,7 +1032,7 @@ fn resolve_value(
         match holds {
             Holds::Object => {
                 at.push(Step::Key(i));
-                resolve_value(root, at, options, metadata, path, includes, preresolved, calc_scope, secret_originals);
+                resolve_value(root, at, options, metadata, path, includes, preresolved, calc_scope, secret_originals, child_in_secret);
                 at.pop();
                 path.truncate(base_len);
             }
@@ -970,7 +1043,7 @@ fn resolve_value(
                     // Only an item that is an object has anything to resolve.
                     if object_at_mut(root, at).is_some() {
                         push_item_segment(path, idx);
-                        resolve_value(root, at, options, metadata, path, includes, preresolved, calc_scope, secret_originals);
+                        resolve_value(root, at, options, metadata, path, includes, preresolved, calc_scope, secret_originals, child_in_secret);
                         path.truncate(list_len);
                     }
                     at.pop();
@@ -988,7 +1061,7 @@ fn resolve_value(
             let Some((key, meta)) = mm.get_key_value(k.as_str()) else { continue };
             (key.as_str(), meta)
         };
-        apply_markers(root, at, i, key, meta, options, path, metadata, preresolved, calc_scope, &local_calc, depth);
+        apply_markers(root, at, i, key, meta, options, path, metadata, preresolved, calc_scope, &local_calc, depth, in_secret);
     }
 
     // Third pass: auto-{} interpolation on all string values
@@ -1081,7 +1154,6 @@ fn marker_bits(markers: &[String]) -> u32 {
             "ref" => mk::REF,
             "replace" => mk::REPLACE,
             "round" => mk::ROUND,
-            "secret" => mk::SECRET,
             "sort" => mk::SORT,
             "spam" => mk::SPAM,
             "split" => mk::SPLIT,
@@ -1089,10 +1161,36 @@ fn marker_bits(markers: &[String]) -> u32 {
             "unique" => mk::UNIQUE,
             "version" => mk::VERSION,
             "watch" => mk::WATCH,
+            other if crate::value::names_secret(other) => mk::SECRET,
             _ => 0,
         };
     }
     bits
+}
+
+/// The error `:calc` leaves. What it quotes is a piece of the expression,
+/// which under `:secret` is the value: `pin:secret:env:calc PIN` printed the
+/// PIN it could not read as a number.
+fn calc_error(e: String, secret: bool) -> String {
+    match (e.find('\''), e.rfind('\'')) {
+        (Some(open), Some(close)) if secret && open < close => {
+            format!("CALC_ERR: {}[SECRET]{}", &e[..=open], &e[close..])
+        }
+        _ => format!("CALC_ERR: {}", e),
+    }
+}
+
+/// A file's path as an error may quote it.
+///
+/// safety: under `:secret` the value is hidden whatever it is used for. Most
+/// often it is a path only by mistake — `password:secret:include hunter2` —
+/// and an error quoting it was the one place that printed it.
+fn path_to_show(path: &str, secret: bool) -> &str {
+    if secret {
+        "[SECRET]"
+    } else {
+        path
+    }
 }
 
 /// Run the markers of one key: `key` sits at position `slot` of the object
@@ -1112,11 +1210,16 @@ fn apply_markers(
     calc_scope: &CalcScope,
     local_calc: &LocalCalc,
     depth: usize,
+    in_secret: bool,
 ) {
     let markers = &meta.markers;
     // perf: one pass classifies the chain; every marker test below is a bit
     // test instead of a scan with string compares (~35 scans per key before).
     let mb = marker_bits(markers);
+    // safety: an engine error stays readable under `:secret` — it is a
+    // failure to report — so it must not quote the value it failed on. Asked
+    // of the key's own chain alone, a key inside a `:secret` group quoted it.
+    let secret = in_secret || mb & mk::SECRET != 0;
 
     // ── :spam ──
     // Syntax: key:spam:MAX_CALLS:WINDOW_SEC target
@@ -1146,12 +1249,10 @@ fn apply_markers(
         let bucket_key = format!("{}::{}", key, target);
 
         if !allow_spam_access(&bucket_key, max_calls, window_sec) {
-            // safety: the target is the key's own value, and under `:secret`
-            // that value is the secret. The error is left in the clear (it is
-            // a failure to report), so it must not carry what it names: the
-            // second resolve of `k:spam:1:60:secret hunter2` in one process
-            // printed `SPAM_ERR: 'hunter2' exceeded …`.
-            let shown = if mb & mk::SECRET != 0 { "[SECRET]" } else { target.as_str() };
+            // safety: the target is the key's own value: the second resolve of
+            // `k:spam:1:60:secret hunter2` in one process printed
+            // `SPAM_ERR: 'hunter2' exceeded …`.
+            let shown = if secret { "[SECRET]" } else { target.as_str() };
             put_at(root, at, slot,
                 Value::String(format!(
                     "SPAM_ERR: '{}' exceeded {} calls per {}s",
@@ -1195,11 +1296,12 @@ fn apply_markers(
                     }
                 }
             }
+            let shown = path_to_show(file_path, secret);
             let base = options
                 .base_path
                 .as_deref()
                 .unwrap_or(".");
-            let full = match jail_path(base, file_path) {
+            let full = match jail_path(base, file_path, shown) {
                 Ok(p) => p,
                 Err(e) => {
                     put_at(root, at, slot, Value::String(format!("INCLUDE_ERR: {}", e)));
@@ -1210,14 +1312,14 @@ fn apply_markers(
                 put_at(root, at, slot, Value::String(format!("INCLUDE_ERR: {}", e)));
                 return;
             }
-            let _open = match include_enter(&full, file_path) {
+            let _open = match include_enter(&full, shown) {
                 Ok(g) => g,
                 Err(e) => {
                     put_at(root, at, slot, Value::String(format!("INCLUDE_ERR: {}", e)));
                     return;
                 }
             };
-            match read_budgeted(&full, file_path) {
+            match read_budgeted(&full, shown) {
                 Ok(text) => {
                     let mut included = parser::parse(&text);
                     if included.mode == Mode::Active {
@@ -1226,7 +1328,7 @@ fn apply_markers(
                         if let Some(parent) = full.parent() {
                             child_opts.base_path = Some(parent.to_string_lossy().into_owned());
                         }
-                        resolve(&mut included, &child_opts);
+                        resolve_scoped(&mut included, &child_opts, false, secret);
                     }
                     let placed = placed_document(included.root, depth, mb & mk::SECRET != 0);
                     put_at(root, at, slot, placed);
@@ -1263,7 +1365,13 @@ fn apply_markers(
             let force_string = wants_string(meta);
             let secret = mb & mk::SECRET != 0;
             let resolved = if let Some(val) = env_val.filter(|v| !v.is_empty()) {
-                external_value(val, force_string, secret)
+                // safety: a copy like any other. 100 000 keys that read one
+                // variable of 8 KB made 780 MB out of a document of 1.2 MB.
+                if charge_expansion(val.len()) {
+                    external_value(val, force_string, secret)
+                } else {
+                    Value::String(LIMIT_ERR.to_string())
+                }
             } else {
                 default_argument(markers).map_or(Value::Null, |fallback| external_value(&fallback, force_string, secret))
             };
@@ -1317,7 +1425,7 @@ fn apply_markers(
                                     put_at(root, at, slot, v);
                                 }
                                 Err(e) => {
-                                    put_at(root, at, slot, Value::String(format!("CALC_ERR: {}", e)));
+                                    put_at(root, at, slot, Value::String(calc_error(e, secret)));
                                 }
                             }
                         } else {
@@ -1489,9 +1597,7 @@ fn apply_markers(
                     put_at(root, at, slot, v);
                 }
                 Err(e) => {
-                    put_at(root, at, slot,
-                        Value::String(format!("CALC_ERR: {}", e)),
-                    );
+                    put_at(root, at, slot, Value::String(calc_error(e, secret)));
                 }
             }
         }
@@ -1611,19 +1717,20 @@ fn apply_markers(
     // ── :split ──
     if mb & mk::SPLIT != 0 {
         if let Some(Value::String(s)) = value_at(root, at, slot) {
-            let split_idx = markers.iter().position(|m| m == "split").unwrap();
-            let sep = if split_idx + 1 < markers.len() {
-                delimiter_from_keyword(&markers[split_idx + 1])
+            let sep = split_separator(markers);
+            let parts = || split_parts(s, &sep);
+            // safety: a text that was copied here is charged by its length,
+            // and each byte of `x,x,x` becomes a value many times its size:
+            // `k:ref:split big` on 10 000 lines took 2 GB. A text that stands
+            // in the document is not charged, as nothing repeats it.
+            // One that `:inherit` copied was charged there.
+            let copied = mb & (mk::ENV | mk::REF | mk::ALIAS | mk::SPAM) != 0;
+            let split = if copied && !charge_expansion(parts().count().saturating_mul(VALUE_COST)) {
+                Value::String(LIMIT_ERR.to_string())
             } else {
-                ",".to_string()
+                Value::Array(parts().map(cast_primitive).collect())
             };
-            let items: Vec<Value> = s
-                .split(&sep)
-                .map(|p| p.trim())
-                .filter(|p| !p.is_empty())
-                .map(|p| cast_primitive(p))
-                .collect();
-            put_at(root, at, slot, Value::Array(items));
+            put_at(root, at, slot, split);
         }
     }
 
@@ -1657,7 +1764,7 @@ fn apply_markers(
     }
 
     // ── :default (standalone, without :env) ──
-    if (mb & mk::DEFAULT != 0) && !(mb & mk::ENV != 0) {
+    if (mb & mk::DEFAULT != 0) && (mb & mk::ENV == 0) {
         let is_empty = match value_at(root, at, slot) {
             Some(Value::Null) | None => true,
             Some(Value::String(s)) if s.is_empty() => true,
@@ -1887,7 +1994,7 @@ fn apply_markers(
             Some(Value::String(s)) if s.is_empty() => true,
             Some(Value::String(s)) => {
                 let base = options.base_path.as_deref().unwrap_or(".");
-                match jail_path(base, s) {
+                match jail_path(base, s, s) {
                     Ok(safe) => !safe.exists(),
                     Err(_) => true, // path escapes jail → treat as missing → use fallback
                 }
@@ -1949,8 +2056,9 @@ fn apply_markers(
                 );
                 return;
             }
+            let shown = path_to_show(file_path, secret);
             let base = options.base_path.as_deref().unwrap_or(".");
-            let full = match jail_path(base, file_path) {
+            let full = match jail_path(base, file_path, shown) {
                 Ok(p) => p,
                 Err(e) => {
                     put_at(root, at, slot, Value::String(format!("WATCH_ERR: {}", e)));
@@ -1964,7 +2072,7 @@ fn apply_markers(
             let watch_idx = markers.iter().position(|m| m == "watch").unwrap();
             let key_path = markers.get(watch_idx + 1).cloned();
 
-            match read_budgeted(&full, file_path) {
+            match read_budgeted(&full, shown) {
                 Ok(content) => {
                     let value = if let Some(ref kp) = key_path {
                         extract_from_file_content(&content, kp, full.extension().and_then(|e| e.to_str()).unwrap_or("")).unwrap_or(Value::Null)
@@ -2028,16 +2136,30 @@ fn apply_markers(
             if wasm_rt.has_marker(marker) {
                 // Collect args: all marker parts after this marker name
                 let marker_idx = markers.iter().position(|m| m == marker).unwrap();
-                let args: Vec<String> = markers[marker_idx + 1..].to_vec();
-                let current_value = value_at(root, at, slot).cloned().unwrap_or(Value::Null);
-                match wasm_rt.apply_marker(marker, &current_value, &args) {
-                    Ok(result) => {
-                        put_at(root, at, slot, result);
-                    }
-                    Err(e) => {
-                        put_at(root, at, slot, Value::String(format!("WASM_ERR: {}", e)));
+                let mut args: Vec<String> = markers[marker_idx + 1..].to_vec();
+                let mut current_value = value_at(root, at, slot).cloned().unwrap_or(Value::Null);
+                if secret {
+                    // safety: a module sees the mask of a secret, not the
+                    // secret. It was handed the default a secret falls back
+                    // to, being the rest of the chain, and the plain value of
+                    // a key in a `:secret` group, masked only with the group.
+                    mask_secret_value(&mut current_value);
+                    let default = args.iter().position(|arg| arg == "default").map_or(args.len(), |i| i + 1);
+                    for arg in &mut args[default..] {
+                        *arg = "[SECRET]".to_string();
                     }
                 }
+                let answer = metered(|fuel| wasm_rt.metered_apply(marker, &current_value, &args, fuel));
+                let mut result = match answer {
+                    Some(Ok(result)) => result,
+                    Some(Err(e)) => Value::String(format!("WASM_ERR: {}", e)),
+                    None => Value::String(LIMIT_ERR.to_string()),
+                };
+                // safety: an answer is up to 256 KiB from a key of ten bytes.
+                if let Err(e) = charge_value(&result, depth) {
+                    result = Value::String(e.to_string());
+                }
+                put_at(root, at, slot, result);
                 break; // Only apply one WASM marker per key
             }
         }
@@ -2046,7 +2168,7 @@ fn apply_markers(
     // ── Constraint validation (always last, after all markers resolved) ──
     if let Some(ref c) = meta.constraints {
         if let Some(v) = value_at_mut(root, at, slot) {
-            if let Some(err) = constraint_violation(key, v, c) {
+            if let Some(err) = constraint_violation(key, v, c, in_secret) {
                 *v = Value::String(err);
             }
         }
@@ -2057,8 +2179,12 @@ fn apply_markers(
 
 /// The error a value earns against its constraints, or `None` when it passes.
 ///
+/// `in_secret` says the value lies in a group under `:secret`: a number in it
+/// is not quoted although it is not masked yet. Of a text only the length is
+/// ever told, here as under `:secret` itself.
+///
 /// perf: reads the value in place — the previous version cloned it first.
-fn constraint_violation(key: &str, val: &Value, c: &Constraints) -> Option<String> {
+fn constraint_violation(key: &str, val: &Value, c: &Constraints, in_secret: bool) -> Option<String> {
     // required
     if c.required {
         // A key written without a value parses as an empty group; for
@@ -2126,14 +2252,18 @@ fn constraint_violation(key: &str, val: &Value, c: &Constraints) -> Option<Strin
         _                => None,
     };
     if let Some(n) = num {
+        let shown = || match val {
+            Value::Int(_) | Value::Float(_) if in_secret => "[SECRET]".to_string(),
+            _ => n.to_string(),
+        };
         if let Some(min) = c.min {
             if n < min {
-                return Some(format!("CONSTRAINT_ERR: '{}' value {} is below min {}", key, n, min));
+                return Some(format!("CONSTRAINT_ERR: '{}' value {} is below min {}", key, shown(), min));
             }
         }
         if let Some(max) = c.max {
             if n > max {
-                return Some(format!("CONSTRAINT_ERR: '{}' value {} exceeds max {}", key, n, max));
+                return Some(format!("CONSTRAINT_ERR: '{}' value {} exceeds max {}", key, shown(), max));
             }
         }
     }
@@ -2313,11 +2443,7 @@ fn format_float_pattern(pattern: &str, f: f64) -> String {
                     _ => ('+', exp_part),
                 };
                 // Strip the decimal point if the mantissa is an integer (1.0 → 1)
-                let mantissa_clean = if mantissa.ends_with(".0") {
-                    &mantissa[..mantissa.len() - 2]
-                } else {
-                    mantissa
-                };
+                let mantissa_clean = mantissa.strip_suffix(".0").unwrap_or(mantissa);
                 return format!("{}e{}{}", mantissa_clean, sign, digits);
             }
             return raw;
@@ -2684,7 +2810,7 @@ fn value_to_string(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Int(n) => n.to_string(),
-        Value::Float(f) => format_number(*f as f64),
+        Value::Float(f) => format_number(*f),
         Value::Bool(b) => b.to_string(),
         Value::Null => "null".to_string(),
         // safety: a `:secret` value MUST NOT reach a string sink as plaintext.
@@ -2709,7 +2835,7 @@ fn format_number(n: f64) -> String {
 struct CalcScope {
     /// Positions of the root keys a single-pass token lookup cannot find
     /// (see [`is_calc_special_key`]).
-    root_special: Vec<usize>,
+    root_special: SpecialKeys,
 }
 
 impl CalcScope {
@@ -2723,11 +2849,23 @@ impl CalcScope {
 /// The same for the object being resolved, found on its first `:calc`.
 #[derive(Default)]
 struct LocalCalc {
-    special: std::cell::OnceCell<Vec<usize>>,
+    special: std::cell::OnceCell<SpecialKeys>,
 }
 
-fn special_key_positions(map: &Map) -> Vec<usize> {
-    map.keys().enumerate().filter(|(_, k)| is_calc_special_key(k)).map(|(i, _)| i).collect()
+#[derive(Default)]
+struct SpecialKeys {
+    /// Their places in the object, ascending.
+    at: Vec<usize>,
+    /// The lengths they have, ascending.
+    lengths: Vec<usize>,
+}
+
+fn special_key_positions(map: &Map) -> SpecialKeys {
+    let (at, mut lengths): (Vec<usize>, Vec<usize>) =
+        map.keys().enumerate().filter(|(_, k)| is_calc_special_key(k)).map(|(i, k)| (i, k.len())).unzip();
+    lengths.sort_unstable();
+    lengths.dedup();
+    SpecialKeys { at, lengths }
 }
 
 /// A key that whole-word substitution can reach in ways a token lookup cannot:
@@ -2764,7 +2902,7 @@ fn substitute_calc_vars(
     scope: &CalcScope,
     local_calc: &LocalCalc,
 ) -> Option<String> {
-    let local_is_root = root.map_or(false, |r| std::ptr::eq(r, local));
+    let local_is_root = root.is_some_and(|r| std::ptr::eq(r, local));
     let numeric = |m: &Map, k: &str| m.get(k).and_then(value_as_number);
     let numeric_at = |m: &Map, i: usize| m.get_index(i).and_then(|(_, v)| value_as_number(v));
     let lookup = |name: &str| -> Option<f64> {
@@ -2776,18 +2914,30 @@ fn substitute_calc_vars(
         root.and_then(|r| numeric(r, name))
     };
 
-    let local_special: &[usize] = if local_is_root {
+    let local_special: &SpecialKeys = if local_is_root {
         &scope.root_special
     } else {
         local_calc.special.get_or_init(|| special_key_positions(local))
     };
+    // perf: every special key is looked at for every expression below, which
+    // 4 000 keys like `a-1` next to 4 000 `:calc` lines made 3 s of. When
+    // the expression has fewer places for a key than there are keys, it is
+    // the places that are looked at.
+    let outer = if local_is_root { None } else { root };
+    let keys = local_special.at.len() + outer.map_or(0, |_| scope.root_special.at.len());
+    let lengths = local_special.lengths.len().max(scope.root_special.lengths.len()).min(expr.len());
+    if keys > 64 && expr.len() * (lengths + 1) * (expr.len() / 2 + 1).min(16) < keys {
+        return substitute_by_place(expr, local, self_key, local_special, outer, &scope.root_special);
+    }
+
     let special_in_play = scope
         .root_special
+        .at
         .iter()
-        .any(|&i| root.map_or(false, |r| numeric_at(r, i).is_some()))
+        .any(|&i| root.is_some_and(|r| numeric_at(r, i).is_some()))
         || (!local_is_root
-            && local_special.iter().any(|&i| {
-                local.get_index(i).map_or(false, |(k, v)| k != self_key && value_as_number(v).is_some())
+            && local_special.at.iter().any(|&i| {
+                local.get_index(i).is_some_and(|(k, v)| k != self_key && value_as_number(v).is_some())
             }));
 
     if special_in_play {
@@ -2807,10 +2957,8 @@ fn substitute_calc_vars(
                 i += 1;
             }
         }
-        let maps: [(Option<&Map>, &[usize]); 2] = [
-            (Some(local), local_special),
-            (if local_is_root { None } else { root }, &scope.root_special),
-        ];
+        let maps: [(Option<&Map>, &[usize]); 2] =
+            [(Some(local), &local_special.at), (outer, &scope.root_special.at)];
         for (m, special) in maps {
             let Some(m) = m else { continue };
             let is_local = std::ptr::eq(m, local);
@@ -2821,6 +2969,13 @@ fn substitute_calc_vars(
             for idx in candidates {
                 let Some((rk, rv)) = m.get_index(idx) else { continue };
                 if is_local && rk == self_key {
+                    continue;
+                }
+                // perf: nearly no special key stands in a given expression,
+                // and one that does not leaves it as it is. The expression
+                // was built anew for each: 4 000 keys like `a-1` next to
+                // 4 000 `:calc` lines took 3 s.
+                if memchr::memmem::find(resolved.as_bytes(), rk.as_bytes()).is_none() {
                     continue;
                 }
                 if let Some(n) = value_as_number(rv) {
@@ -2858,6 +3013,70 @@ fn substitute_calc_vars(
         }
     }
     Some(out)
+}
+
+/// The sequential replacement of `substitute_calc_vars`, by what stands in
+/// the expression: of the keys found in it as whole words, the first in
+/// document order is replaced, then the first after that one, and so on.
+fn substitute_by_place(
+    expr: &str,
+    local: &Map,
+    self_key: &str,
+    local_special: &SpecialKeys,
+    outer: Option<&Map>,
+    outer_special: &SpecialKeys,
+) -> Option<String> {
+    let mut resolved = expr.to_string();
+    for (m, special) in [(Some(local), local_special), (outer, outer_special)] {
+        let Some(m) = m else { continue };
+        let is_local = std::ptr::eq(m, local);
+        let mut from = 0;
+        while let Some((at, n)) = first_key_in(&resolved, m, special, from, if is_local { Some(self_key) } else { None }) {
+            let Some((key, _)) = m.get_index(at) else { break };
+            resolved = replace_word(&resolved, key, &format_number(n));
+            if resolved.len() > MAX_CALC_RESOLVED_LEN {
+                return None;
+            }
+            from = at + 1;
+        }
+    }
+    Some(resolved)
+}
+
+/// The first key of `m`, at `from` or later, that holds a number and stands
+/// in `text` as a whole word.
+fn first_key_in(text: &str, m: &Map, special: &SpecialKeys, from: usize, but: Option<&str>) -> Option<(usize, f64)> {
+    let bytes = text.as_bytes();
+    let mut best: Option<(usize, f64)> = None;
+    let mut consider = |word: &str| {
+        let Some((at, key, value)) = m.get_full(word) else { return };
+        if at < from || best.is_some_and(|(b, _)| b <= at) || but == Some(key.as_str()) {
+            return;
+        }
+        if let Some(n) = value_as_number(value) {
+            best = Some((at, n));
+        }
+    };
+    for start in 0..bytes.len() {
+        if !text.is_char_boundary(start) || start > 0 && is_word_char(bytes[start - 1]) {
+            continue;
+        }
+        // An ordinary key is a run of word characters, whole.
+        let run = bytes[start..].iter().take_while(|b| is_word_char(**b)).count();
+        if run > 0 {
+            consider(&text[start..start + run]);
+        }
+        for len in &special.lengths {
+            let end = start + len;
+            if end > bytes.len() {
+                break;
+            }
+            if end != start + run && text.is_char_boundary(end) && (end == bytes.len() || !is_word_char(bytes[end])) {
+                consider(&text[start..end]);
+            }
+        }
+    }
+    best
 }
 
 /// Replace whole-word occurrences of `word` with `replacement`.
@@ -2982,7 +3201,7 @@ fn mask_secret_literals(value: &mut Value, metadata: &Map<MetaMap>, path: &mut S
 /// `path` is where the object sits.
 fn mask_secret_keys(map: &mut Map, mm: &MetaMap, path: &str, originals: &mut SecretOriginals) {
     for (key, meta) in mm {
-        if !has_marker(&meta.markers, "secret") {
+        if !meta.is_secret() {
             continue;
         }
         if let Some(v) = map.get_mut(key.as_str()) {
@@ -3032,21 +3251,75 @@ fn masked_copy(v: &Value) -> Value {
 fn mask_declared_secrets(root: &mut Value, metadata: &Map<MetaMap>, originals: &mut SecretOriginals) {
     let mut paths: Vec<&str> = metadata
         .iter()
-        .filter(|(_, mm)| mm.values().any(|meta| has_marker(&meta.markers, "secret")))
+        .filter(|(_, mm)| mm.values().any(|meta| meta.is_secret()))
         .map(|(path, _)| path.as_str())
         .collect();
     paths.sort_by_key(|path| path.len());
     for path in paths {
-        if let Some(map) = object_at_path_mut(root, path) {
-            mask_secret_keys(map, &metadata[path], path, originals);
+        match place_at_path_mut(root, path) {
+            Some(Place::Object(map)) => mask_secret_keys(map, &metadata[path], path, originals),
+            // `- token:secret hunter2` with nothing under it is a text and
+            // has no turn of its own: it stays masked.
+            Some(Place::Item(text)) => mask_secret_value(text),
+            None => {}
         }
     }
 }
 
+/// Hide what an item `- db:secret` holds.
+///
+/// safety: every line under the dash belongs to the item, so in
+/// `- db:secret` / `    pass hunter2` the marker has nothing to hide — `db`
+/// is an empty group — and `pass`, written as if it were in `db`, was
+/// printed. Each key of such an item is given the marker itself, first in its
+/// chain, as `:inherit` does for a group under `:secret`.
+fn spread_item_secrets(root: &mut Value, metadata: &mut Map<MetaMap>) {
+    let items: Vec<String> = metadata
+        .iter()
+        .filter(|(path, mm)| path.contains(".#") && mm.values().any(Meta::is_only_secret))
+        .map(|(path, _)| path.clone())
+        .collect();
+    for path in items {
+        let (Some(Place::Object(item)), Some(mm)) = (place_at_path_mut(root, &path), metadata.get_mut(&path)) else {
+            continue;
+        };
+        // A head without a value is an empty group, or with a type what that
+        // type makes of an empty text: `- db(object):secret` is `""`.
+        let opens = |(head, value): (&String, &Value)| {
+            mm.get(head).filter(|meta| meta.is_only_secret()).is_some_and(|meta| match value {
+                Value::Object(group) => group.is_empty(),
+                Value::String(text) if text.is_empty() => true,
+                _ => meta.type_hint.as_deref().is_some_and(|hint| *value == parser::cast_typed_with("", hint, false)),
+            })
+        };
+        if !item.first().is_some_and(opens) {
+            continue;
+        }
+        for key in item.keys().skip(1) {
+            let declared = mm.entry(key.clone()).or_insert_with(|| Meta {
+                markers: Vec::new(),
+                args: Vec::new(),
+                type_hint: None,
+                constraints: None,
+            });
+            if !declared.is_secret() {
+                declared.markers.insert(0, "secret".to_string());
+            }
+        }
+    }
+}
+
+/// What a metadata path names.
+enum Place<'a> {
+    Object(&'a mut Map),
+    /// An item of a list that is a text.
+    Item(&'a mut Value),
+}
+
 /// The object a metadata path names — keys down from the root, and an item
-/// of a list where a segment reads `#<index>` — or `None` when the document
-/// has no object there.
-fn object_at_path_mut<'a>(root: &'a mut Value, path: &str) -> Option<&'a mut Map> {
+/// of a list where a segment reads `#<index>` — or the item itself where it
+/// is a text; `None` when the document has neither there.
+fn place_at_path_mut<'a>(root: &'a mut Value, path: &str) -> Option<Place<'a>> {
     let mut current = match root {
         Value::Object(map) => map,
         _ => return None,
@@ -3064,13 +3337,14 @@ fn object_at_path_mut<'a>(root: &'a mut Value, path: &str) -> Option<&'a mut Map
                 let index: usize = item.strip_prefix('#')?.parse().ok()?;
                 match items.get_mut(index)? {
                     Value::Object(map) => map,
+                    item @ Value::String(_) if rest.is_empty() => return Some(Place::Item(item)),
                     _ => return None,
                 }
             }
             _ => return None,
         };
     }
-    Some(current)
+    Some(Place::Object(current))
 }
 
 /// The first segment of a metadata path, unescaped, and the path after it
@@ -3116,6 +3390,50 @@ fn mask_secret_subtree(child: &mut Value, metadata: &Map<MetaMap>, path: &mut St
         }
         _ => {}
     }
+}
+
+/// What `:split` in this chain cuts at.
+fn split_separator(markers: &[String]) -> String {
+    let at = markers.iter().position(|m| m == "split");
+    at.and_then(|at| markers.get(at + 1)).map_or_else(|| ",".to_string(), |word| delimiter_from_keyword(word))
+}
+
+/// The items `:split` makes of a text.
+fn split_parts<'a>(text: &'a str, sep: &'a str) -> impl Iterator<Item = &'a str> {
+    text.split(sep).map(str::trim).filter(|part| !part.is_empty())
+}
+
+/// What the items of a copied `key:split` text will cost against the budget.
+///
+/// The text may be one of a list or a group that `:random`, `:geo` or `:i18n`
+/// picks from first, or a default in the chain itself: the longest counts.
+fn split_cost(value: Option<&Value>, meta: &Meta) -> usize {
+    fn most_parts(value: &Value, sep: &str) -> usize {
+        match value {
+            Value::String(text) => split_parts(text, sep).count(),
+            Value::Array(items) => items.iter().map(|item| most_parts(item, sep)).max().unwrap_or(0),
+            Value::Object(map) => map.values().map(|item| most_parts(item, sep)).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+    if !has_marker(&meta.markers, "split") {
+        return 0;
+    }
+    let sep = split_separator(&meta.markers);
+    let in_chain = meta.markers.iter().map(|text| split_parts(text, &sep).count()).max().unwrap_or(0);
+    value.map_or(0, |value| most_parts(value, &sep)).max(in_chain).saturating_mul(VALUE_COST)
+}
+
+/// The value a metadata path leads to from `value`.
+fn below<'a>(mut value: &'a Value, path: &str) -> Option<&'a Value> {
+    for segment in meta_path_segments(path) {
+        value = match value {
+            Value::Array(items) => items.get(segment.strip_prefix('#')?.parse::<usize>().ok()?)?,
+            Value::Object(map) => map.get(segment.as_str())?,
+            _ => return None,
+        };
+    }
+    Some(value)
 }
 
 /// The first two segments of a metadata path (`parent.field`), or `None` for
@@ -3171,7 +3489,7 @@ fn apply_inheritance(root: &mut Value, metadata: &mut Map<MetaMap>) {
     // Root groups marked `:secret`: what is inherited from them stays secret.
     let secret_groups: Vec<String> = root_meta
         .iter()
-        .filter(|(_, meta)| has_marker(&meta.markers, "secret"))
+        .filter(|(_, meta)| meta.is_secret())
         .map(|(key, _)| key.clone())
         .collect();
 
@@ -3244,7 +3562,9 @@ fn apply_inheritance(root: &mut Value, metadata: &mut Map<MetaMap>) {
         for (k, src) in &source {
             let from = src.unwrap_or(child_key.as_str());
             if let Some(m) = metadata.get(key_segment(from).as_ref()).and_then(|mm| mm.get(k.as_str())) {
-                if src.is_some() && !charge_expansion(meta_cost(k, m)) {
+                // safety: with its `:split` the text becomes many values in
+                // every child: 3 000 of them took 1 GB for 4 096 items.
+                if src.is_some() && !charge_expansion(meta_cost(k, m).saturating_add(split_cost(merged.get(k), m))) {
                     within_budget = false;
                     break;
                 }
@@ -3264,7 +3584,7 @@ fn apply_inheritance(root: &mut Value, metadata: &mut Map<MetaMap>) {
                     type_hint: None,
                     constraints: None,
                 });
-                if !has_marker(&declared.markers, "secret") {
+                if !declared.is_secret() {
                     if !charge_expansion(2 * VALUE_COST + k.len()) {
                         within_budget = false;
                         break;
@@ -3279,7 +3599,12 @@ fn apply_inheritance(root: &mut Value, metadata: &mut Map<MetaMap>) {
                 for path in paths {
                     let Some(mm) = metadata.get(path.as_str()) else { continue };
                     let rest = &path[prefix.len()..];
-                    if !charge_expansion(meta_map_cost(mm).saturating_add(path.len())) {
+                    let group = merged.get(k).and_then(|v| below(v, rest.strip_prefix('.').unwrap_or(rest)));
+                    let split: usize = match group {
+                        Some(Value::Object(group)) => mm.iter().map(|(key, m)| split_cost(group.get(key), m)).sum(),
+                        _ => 0,
+                    };
+                    if !charge_expansion(meta_map_cost(mm).saturating_add(path.len()).saturating_add(split)) {
                         within_budget = false;
                         break;
                     }
@@ -3354,8 +3679,8 @@ fn is_engine_error(s: &str) -> bool {
 /// text; a list or a group keeps its shape and every scalar in it is masked.
 /// An absent value (null) stays null — wrapping it made the secret the text
 /// "null", which `[required]` read as a present value — an existing secret is
-/// kept, and an engine error stays readable: `:secret:watch missing.txt` is
-/// a failure to report, not a value to hide.
+/// kept, and an engine error stays readable, as it quotes nothing that was
+/// under `:secret`.
 fn mask_secret_value(v: &mut Value) {
     match v {
         Value::Secret(_) | Value::Null => {}
@@ -3432,7 +3757,7 @@ fn resolve_interpolation(
         let close = match bytes.get(name_end) {
             Some(b'}') => Some(name_end),
             Some(b':') if !no_more_closes => {
-                if close_cache.map_or(true, |c| c <= name_end) {
+                if close_cache.is_none_or(|c| c <= name_end) {
                     close_cache = memchr::memchr(b'}', &bytes[name_end + 1..]).map(|rel| name_end + 1 + rel);
                     no_more_closes = close_cache.is_none();
                 }
@@ -3512,6 +3837,7 @@ fn resolve_interpolation(
 fn load_includes(
     directives: &[IncludeDirective],
     options: &Options,
+    in_secret: bool,
 ) -> Map {
     let mut map = Map::default();
     let base = options.base_path.as_deref().unwrap_or(".");
@@ -3520,7 +3846,7 @@ fn load_includes(
         return map;
     }
     for inc in directives {
-        let full = match jail_path(base, &inc.path) {
+        let full = match jail_path(base, &inc.path, &inc.path) {
             Ok(p) => p,
             Err(_) => continue,
         };
@@ -3539,7 +3865,7 @@ fn load_includes(
                 if let Some(parent) = full.parent() {
                     child_opts.base_path = Some(parent.to_string_lossy().into_owned());
                 }
-                resolve(&mut included, &child_opts);
+                resolve_scoped(&mut included, &child_opts, false, in_secret);
             }
             map.insert(inc.alias.clone(), included.root);
         }
@@ -3554,6 +3880,7 @@ fn load_includes(
 fn load_packages(
     directives: &[UseDirective],
     options: &Options,
+    in_secret: bool,
     #[cfg(feature = "wasm")] wasm_runtime: &mut crate::wasm::WasmMarkerRuntime,
 ) -> Map {
     let mut map = Map::default();
@@ -3572,154 +3899,175 @@ fn load_packages(
         .unwrap_or("./synx_packages");
     let base = options.base_path.as_deref().unwrap_or(".");
     let pkg_root = std::path::Path::new(base).join(pkg_base);
+    let jail = PackageJail::new(base, options.packages_path.is_some());
 
     for ud in directives {
         // @scope/name  → package dir is <pkg_root>/@scope/name
-        if !is_contained_relative(&ud.package) {
+        // safety: the alias becomes a key of the document, and `__proto__`,
+        // `constructor` and `prototype` are never one.
+        if !is_contained_relative(&ud.package) || parser::is_reserved_js_key(&ud.alias) {
             continue;
         }
         let pkg_dir = pkg_root.join(&ud.package);
-
-        // Check if this is a WASM marker package (type markers in manifest)
-        #[cfg(feature = "wasm")]
-        {
-            if is_marker_package(&pkg_dir) {
-                // Load the .wasm file from the package
-                let wasm_entry = read_manifest_wasm(&pkg_dir)
-                    .unwrap_or_else(|| pkg_dir.join("src").join("main.wasm"));
-                let caps = read_manifest_capabilities(&pkg_dir);
-                if wasm_entry.is_file() {
-                    if let Ok(wasm_bytes) = std::fs::read(&wasm_entry) {
-                        match wasm_runtime.load_module(&wasm_bytes, caps) {
-                            Ok(_markers) => {}
-                            Err(e) => {
-                                map.insert(
-                                    ud.alias.clone(),
-                                    Value::String(format!("WASM_ERR: {}", e)),
-                                );
-                            }
-                        }
-                    }
-                }
-                continue;
+        let loaded = load_package(
+            ud,
+            &pkg_dir,
+            &jail,
+            options,
+            in_secret,
+            #[cfg(feature = "wasm")]
+            wasm_runtime,
+        );
+        match loaded {
+            Ok(Some(root)) => {
+                map.insert(ud.alias.clone(), root);
             }
-        }
-
-        // Read entry point from manifest (synx-pkg.synx), fall back to src/main.synx
-        let entry = read_manifest_main(&pkg_dir)
-            .unwrap_or_else(|| pkg_dir.join("src").join("main.synx"));
-
-        if !entry.is_file() {
-            continue;
-        }
-        if check_file_size(&entry).is_err() {
-            continue;
-        }
-        let opened = std::fs::canonicalize(&entry).unwrap_or_else(|_| entry.clone());
-        let _open = match include_enter(&opened, &ud.package) {
-            Ok(g) => g,
-            Err(_) => continue,
-        };
-        if let Ok(text) = read_budgeted(&entry, &ud.package) {
-            let mut parsed = parser::parse(&text);
-            if parsed.mode == Mode::Active {
-                let mut child_opts = options.clone();
-                child_opts._include_depth += 1;
-                child_opts.base_path = Some(
-                    entry.parent().unwrap_or(&pkg_dir).to_string_lossy().into_owned()
+            Ok(None) => {}
+            // Said, unlike a package that is not there: a linked package used
+            // to load, and the way to have it again is `packages_path`.
+            Err(Escapes) => {
+                map.insert(
+                    ud.alias.clone(),
+                    Value::String(format!("INCLUDE_ERR: SECURITY: package path escapes base directory: '{}'", ud.package)),
                 );
-                resolve(&mut parsed, &child_opts);
             }
-            map.insert(ud.alias.clone(), parsed.root);
         }
     }
     map
 }
 
-/// Read synx-pkg.synx manifest and extract the `main` entry point path.
-/// Returns the absolute path to the entry file, or None if manifest is missing/invalid.
-fn read_manifest_main(pkg_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let manifest = pkg_dir.join("synx-pkg.synx");
-    let text = std::fs::read_to_string(&manifest).ok()?;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("main ") {
-            let entry_path = rest.trim();
-            if is_contained_relative(entry_path) {
-                return Some(pkg_dir.join(entry_path));
-            }
-        }
-        // Legacy field name support
-        if let Some(rest) = trimmed.strip_prefix("entry ") {
-            let entry_path = rest.trim();
-            if is_contained_relative(entry_path) {
-                return Some(pkg_dir.join(entry_path));
-            }
-        }
+/// The value `!use` puts under the alias; `None` when the package puts none
+/// there (it is missing, or it provides markers).
+fn load_package(
+    ud: &UseDirective,
+    pkg_dir: &std::path::Path,
+    jail: &PackageJail,
+    options: &Options,
+    in_secret: bool,
+    #[cfg(feature = "wasm")] wasm_runtime: &mut crate::wasm::WasmMarkerRuntime,
+) -> Result<Option<Value>, Escapes> {
+    let manifest = jail
+        .locate(&pkg_dir.join("synx-pkg.synx"))?
+        .filter(|path| check_file_size(path).is_ok())
+        .and_then(|path| read_budgeted(&path, &ud.package).ok())
+        .map(|text| PackageManifest::read(&text))
+        .unwrap_or_default();
+
+    #[cfg(feature = "wasm")]
+    if manifest.is_marker_package {
+        let entry = pkg_dir.join(manifest.wasm.as_deref().unwrap_or("src/main.wasm"));
+        let Some(wasm) = jail.locate(&entry)?.and_then(|path| read_bytes_budgeted(&path, &ud.package).ok()) else {
+            return Ok(None);
+        };
+        let capabilities = manifest.capabilities.unwrap_or_default();
+        return Ok(match metered(|fuel| wasm_runtime.metered_load(&wasm, capabilities, fuel)) {
+            Some(Ok(_markers)) => None,
+            Some(Err(e)) => Some(Value::String(format!("WASM_ERR: {}", e))),
+            None => Some(Value::String(LIMIT_ERR.to_string())),
+        });
     }
-    None
+
+    let entry = pkg_dir.join(manifest.main.as_deref().unwrap_or("src/main.synx"));
+    let Some(real) = jail.locate(&entry)? else { return Ok(None) };
+    if check_file_size(&real).is_err() {
+        return Ok(None);
+    }
+    let Ok(_open) = include_enter(&real, &ud.package) else { return Ok(None) };
+    let Ok(text) = read_budgeted(&real, &ud.package) else { return Ok(None) };
+    let mut parsed = parser::parse(&text);
+    if parsed.mode == Mode::Active {
+        let mut child_opts = options.clone();
+        child_opts._include_depth += 1;
+        child_opts.base_path = Some(entry.parent().unwrap_or(pkg_dir).to_string_lossy().into_owned());
+        resolve_scoped(&mut parsed, &child_opts, false, in_secret);
+    }
+    Ok(Some(parsed.root))
 }
 
-/// Check if a package is a WASM marker package.
-/// Matches `type markers` in manifest, or `main` pointing to a `.wasm` file.
-#[cfg(feature = "wasm")]
-fn is_marker_package(pkg_dir: &std::path::Path) -> bool {
-    let manifest = pkg_dir.join("synx-pkg.synx");
-    if let Ok(text) = std::fs::read_to_string(&manifest) {
+/// The directory the files of the packages one document uses must really lie in.
+///
+/// safety: a package's name and the paths in its manifest are held to their
+/// directory by their text, but any part of the way to a file may be a link,
+/// and a cloned repository can carry one: `synx_packages` pointing at a
+/// folder outside made `!use` read `<there>/@x/y/src/main.synx` into the
+/// document, past the jail `:include` is held to. Unless the host has said
+/// where packages are (`Options::packages_path`) — then a linked package is
+/// its own arrangement — every file is judged by its real path.
+struct PackageJail(Option<std::path::PathBuf>);
+
+/// A file of a package leads out of the base directory.
+struct Escapes;
+
+impl PackageJail {
+    fn new(base: &str, host_chose_the_directory: bool) -> Self {
+        if host_chose_the_directory {
+            return PackageJail(None);
+        }
+        // An unresolvable base is kept as written: no real path starts with it.
+        let base = if base.is_empty() { "." } else { base };
+        PackageJail(Some(std::fs::canonicalize(base).unwrap_or_else(|_| std::path::PathBuf::from(base))))
+    }
+
+    /// The real path of `file`, or `None` when there is no such file.
+    fn locate(&self, file: &std::path::Path) -> Result<Option<std::path::PathBuf>, Escapes> {
+        let real = match (std::fs::canonicalize(file), &self.0) {
+            (Ok(real), Some(jail)) if !real.starts_with(jail) => return Err(Escapes),
+            (Ok(real), _) => real,
+            // Some volumes have no canonical paths to give.
+            (Err(_), None) => file.to_path_buf(),
+            (Err(_), Some(_)) => return Ok(None),
+        };
+        Ok(real.is_file().then_some(real))
+    }
+}
+
+/// What `synx-pkg.synx` says about how to load the package.
+#[derive(Default)]
+struct PackageManifest {
+    /// `main` or `entry`: the document `!use` puts under the alias.
+    main: Option<String>,
+    /// `type markers`, or a `main` that is a `.wasm` file.
+    #[cfg(feature = "wasm")]
+    is_marker_package: bool,
+    /// `wasm`, or that `main`.
+    #[cfg(feature = "wasm")]
+    wasm: Option<String>,
+    #[cfg(feature = "wasm")]
+    capabilities: Option<crate::wasm::WasmCapabilities>,
+}
+
+impl PackageManifest {
+    /// The first line for each field counts; a path that leaves the package
+    /// is passed over.
+    fn read(text: &str) -> Self {
+        let mut manifest = PackageManifest::default();
         for line in text.lines() {
             let trimmed = line.trim();
-            if trimmed == "type markers" {
-                return true;
+            // `entry` is the legacy name of `main`.
+            let main = trimmed.strip_prefix("main ").map(str::trim);
+            if let Some(path) = main.or_else(|| trimmed.strip_prefix("entry ").map(str::trim)) {
+                if manifest.main.is_none() && is_contained_relative(path) {
+                    manifest.main = Some(path.to_string());
+                }
             }
-            if let Some(rest) = trimmed.strip_prefix("main ") {
-                if rest.trim().ends_with(".wasm") {
-                    return true;
+            #[cfg(feature = "wasm")]
+            {
+                let wasm_main = main.filter(|path| path.ends_with(".wasm"));
+                manifest.is_marker_package |= trimmed == "type markers" || wasm_main.is_some();
+                if let Some(path) = trimmed.strip_prefix("wasm ").map(str::trim).or(wasm_main) {
+                    if manifest.wasm.is_none() && is_contained_relative(path) {
+                        manifest.wasm = Some(path.to_string());
+                    }
+                }
+                if let Some(rest) = trimmed.strip_prefix("permissions ") {
+                    manifest
+                        .capabilities
+                        .get_or_insert_with(|| crate::wasm::WasmCapabilities::from_manifest_line(rest));
                 }
             }
         }
+        manifest
     }
-    false
-}
-
-/// Read the WASM entry point from a marker package manifest.
-#[cfg(feature = "wasm")]
-fn read_manifest_wasm(pkg_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let manifest = pkg_dir.join("synx-pkg.synx");
-    let text = std::fs::read_to_string(&manifest).ok()?;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("wasm ") {
-            let wasm_path = rest.trim();
-            if is_contained_relative(wasm_path) {
-                return Some(pkg_dir.join(wasm_path));
-            }
-        }
-        // Also check `main` if it points to a .wasm file
-        if let Some(rest) = trimmed.strip_prefix("main ") {
-            let path = rest.trim();
-            if path.ends_with(".wasm") && is_contained_relative(path) {
-                return Some(pkg_dir.join(path));
-            }
-        }
-    }
-    None
-}
-
-/// Read capability permissions from a marker package manifest.
-#[cfg(feature = "wasm")]
-fn read_manifest_capabilities(pkg_dir: &std::path::Path) -> crate::wasm::WasmCapabilities {
-    let manifest = pkg_dir.join("synx-pkg.synx");
-    let text = match std::fs::read_to_string(&manifest) {
-        Ok(t) => t,
-        Err(_) => return crate::wasm::WasmCapabilities::default(),
-    };
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("permissions ") {
-            return crate::wasm::WasmCapabilities::from_manifest_line(rest);
-        }
-    }
-    crate::wasm::WasmCapabilities::default()
 }
 
 // ─── Type validation ──────────────────────────────────────
@@ -3859,7 +4207,17 @@ fn merge_constraints(base: &mut Constraints, incoming: &Constraints) {
 /// per-key pass in `apply_markers` is not re-validated against constraints —
 /// otherwise the error message itself would be measured (its length checked
 /// against min/max) instead of the original value.
-fn validate_fields(value: &mut Value, constraints: &Map<FieldRule>, types: &Map<String>, metadata: &Map<MetaMap>) {
+///
+/// `in_secret`: the document is included under `:secret`, and its values are
+/// masked only once it takes its place (a group under `:secret` of its own is
+/// masked by now). What an error quotes of them is not.
+fn validate_fields(
+    value: &mut Value,
+    constraints: &Map<FieldRule>,
+    types: &Map<String>,
+    metadata: &Map<MetaMap>,
+    in_secret: bool,
+) {
     if constraints.is_empty() && types.is_empty() {
         return;
     }
@@ -3871,7 +4229,7 @@ fn validate_fields(value: &mut Value, constraints: &Map<FieldRule>, types: &Map<
                     Value::String(s) if s.starts_with("CONSTRAINT_ERR:") || s.starts_with("TYPE_ERR:")
                 );
                 if !already_errored {
-                    if let Some(err) = constraint_violation(key, val, c) {
+                    if let Some(err) = constraint_violation(key, val, c, in_secret) {
                         *val = Value::String(err);
                     }
                 }
@@ -3885,11 +4243,11 @@ fn validate_fields(value: &mut Value, constraints: &Map<FieldRule>, types: &Map<
                 }
             }
             match val {
-                Value::Object(_) => validate_fields(val, constraints, types, metadata),
+                Value::Object(_) => validate_fields(val, constraints, types, metadata, in_secret),
                 Value::Array(arr) => {
                     for item in arr.iter_mut() {
                         if let Value::Object(_) = item {
-                            validate_fields(item, constraints, types, metadata);
+                            validate_fields(item, constraints, types, metadata, in_secret);
                         }
                     }
                 }
@@ -4088,7 +4446,7 @@ name[required, min:1]
         assert_eq!(map["name"], Value::String("CONSTRAINT_ERR: 'name' is required".into()));
     }
     use crate::{parse, Options, Value};
-    use super::{resolve, read_manifest_main};
+    use super::{resolve, PackageManifest};
     use std::sync::Mutex;
 
     // The :spam buckets are process-global, and clear_spam_buckets() wipes all of
@@ -4570,8 +4928,7 @@ both:calc n.m * hp
 
         let mut cur = &result.root;
         let mut depth = 0usize;
-        loop {
-            let Value::Object(map) = cur else { break };
+        while let Value::Object(map) = cur {
             let key = format!("level_{}", depth);
             match map.get(&key) {
                 Some(next) => {
@@ -4782,17 +5139,8 @@ both:calc n.m * hp
 
     #[test]
     fn test_read_manifest_main_function() {
-        let tmp = std::env::temp_dir().join("synx-manifest-main-test");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(tmp.join("src")).unwrap();
-        std::fs::write(tmp.join("synx-pkg.synx"), "name @test/pkg\nversion 1.0.0\nmain src/main.synx\n").unwrap();
-        std::fs::write(tmp.join("src/main.synx"), "key value\n").unwrap();
-
-        let result = read_manifest_main(&tmp);
-        assert!(result.is_some(), "should read main from synx-pkg.synx");
-        let path = result.unwrap();
-        assert!(path.ends_with("src/main.synx") || path.ends_with("src\\main.synx"));
-        let _ = std::fs::remove_dir_all(&tmp);
+        let manifest = PackageManifest::read("name @test/pkg\nversion 1.0.0\nmain src/main.synx\n");
+        assert_eq!(manifest.main.as_deref(), Some("src/main.synx"));
     }
 }
 
@@ -4871,7 +5219,7 @@ mod hardening_tests {
         assert_eq!(m["def"], secret("abc"));
         assert_eq!(m["fmt"], secret("00005"));
         assert_eq!(m["hosts"], Value::Array(vec![secret("a"), secret("b")]));
-        assert_eq!(m["missing"], Value::String("WATCH_ERR: file not found: nope.txt".into()));
+        assert_eq!(m["missing"], Value::String("WATCH_ERR: file not found: [SECRET]".into()));
         assert_eq!(m["unset"], Value::Null);
         let inc = m["inc"].as_object().unwrap();
         assert_eq!(inc["user"], secret("bob"));
@@ -4927,6 +5275,188 @@ mod hardening_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    // A chain runs to the space, so constraints written after it are a part of
+    // it, and the marker they follow was not known by its name.
+    #[test]
+    fn constraints_after_secret_do_not_unhide_it() {
+        let doc = "!active
+a:secret[enum:x] hunter2
+b:secret[required] hunter2
+c:env:secret[min:3, max:9] V
+d:secret(int) 7731
+e:secret[required]:env V
+f:secret[x
+  user hunter2
+g:include:secret[required] hunter2
+h:alias a
+i {b} {c}
+j:secretary hunter3
+";
+        let m = run(doc, &[("V", "hunter2")]);
+        let json = to_json(&Value::Object(m.clone()));
+        assert!(!json.contains("hunter2") && !json.contains("7731"), "{}", json);
+        assert_eq!(m["a"], secret("hunter2"));
+        // What follows the space in the brackets is a part of the value.
+        assert_eq!(m["c"], Value::Null);
+        assert_eq!(m["e"], secret("hunter2"));
+        assert_eq!(m["f"].as_object().unwrap()["user"], secret("hunter2"));
+        // Another word is another marker.
+        assert_eq!(m["j"], Value::String("hunter3".into()));
+        // What the parser gives is what it gave.
+        assert_eq!(parser::parse(doc).root.as_object().unwrap()["a"], Value::String("hunter2".into()));
+    }
+
+    // B-087 leaves these lines with the parent; the marker goes with them.
+    #[test]
+    fn a_key_line_under_a_secret_list_is_hidden_where_it_lands() {
+        let doc = "!active
+geo:secret:geo
+  US hunter2
+  DE:env V
+  deep
+    key hunter2
+list:secret
+  - hunter2
+  after hunter2
+in
+  one:join:secret
+    a[max:3] 7731
+  open 1
+plain:join
+  shown 2
+last:secret
+  - k hunter2
+    m hunter2
+free 3
+";
+        let m = run(doc, &[("V", "hunter2")]);
+        let json = to_json(&Value::Object(m.clone()));
+        assert!(!json.contains("hunter2") && !json.contains("7731"), "{}", json);
+        assert_eq!(m["DE"], secret("hunter2"));
+        assert_eq!(m["in"].as_object().unwrap()["open"], Value::Int(1));
+        assert_eq!((&m["shown"], &m["free"]), (&Value::Int(2), &Value::Int(3)));
+        let parsed = parser::parse(doc);
+        assert_eq!(parsed.root.as_object().unwrap()["US"], Value::String("hunter2".into()));
+        // A key inside an item of the list is hidden with the list.
+        assert!(!parsed.metadata.contains_key("last.#0"));
+        let back = crate::Synx::decompile(&crate::Synx::compile(doc, false)).unwrap();
+        assert_eq!(run(&back, &[("V", "hunter2")]), m, "{}", back);
+    }
+
+    // The second pass over constraints, by field name, runs while the values
+    // of an included document are still to be masked.
+    #[test]
+    fn a_constraint_by_field_name_does_not_quote_an_included_secret() {
+        let d = dir("secret-by-name");
+        std::fs::write(
+            d.join("inc.synx"),
+            "!active\n!include deep.synx deep\na\n  port[max:5] 1\nb\n  port 7731\nl\n  - port 7732\n    n(int) 1\nc\n  n hunter2\nd {port:deep}\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("deep.synx"), "!active\nx[max:5] 1\nport[max:5] 7733\ny:calc 7.7.3.3\n").unwrap();
+        let doc = "!active\nk:secret:include inc.synx\ng:secret\n  k:include inc.synx\nh {d:k}\nplain:include inc.synx\n";
+        let m = run_in(doc, &[], Some(&d));
+        let plain = to_json(&m["plain"]);
+        assert!(plain.contains("'port' value 7731 exceeds max 5"), "{}", plain);
+        for key in ["k", "g", "h"] {
+            let json = to_json(&m[key]);
+            for quoted in ["773", "hunter2", "7.7"] {
+                assert!(!json.contains(quoted), "{} in {}", quoted, json);
+            }
+        }
+        let b = &m["k"].as_object().unwrap()["b"];
+        assert_eq!(b.as_object().unwrap()["port"], Value::String("CONSTRAINT_ERR: 'port' value [SECRET] exceeds max 5".into()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_typed_head_without_a_value_hides_its_item_too() {
+        for head in ["db(object)", "db(string)", "db(int)", "db(bool)", "db(float)", "db(nosuch)", "db[type:object]", "db"] {
+            for chain in [":secret", ":secret[required]"] {
+                let doc = format!("!active\nl\n  - {}{}\n    pass hunter2\n    in\n      deep hunter2\n", head, chain);
+                let json = to_json(&Value::Object(run(&doc, &[])));
+                assert!(!json.contains("hunter2"), "{}\n{}", doc, json);
+            }
+        }
+        // A head with a value of its own hides that value only.
+        for head in ["id(int):secret 7", "id(random:int):secret", "id:secret x", "id(string):secret x", "id:secret:once"] {
+            let m = run(&format!("!active\nl\n  - {}\n    name Ann\n", head), &[]);
+            assert_eq!(m["l"].as_array().unwrap()[0].as_object().unwrap()["name"], Value::String("Ann".into()), "{}", head);
+        }
+    }
+
+    #[test]
+    fn a_secret_on_a_dash_line_is_hidden() {
+        let doc = "!active
+one
+  - token:secret hunter2
+  - plain text
+  - token:secret:default:hunter2
+  - token:secret[required] hunter2
+  - 'token':secret 'hunter2'
+  - \"token\":secret:default:x \"hunter2\"
+  - 'token'(string):secret 'hunter2'
+  - \"token\"[required]:secret \"hunter2\"
+  - 'quoted (a):secret text'
+  - 'quoted:secret text'
+  - 'a' is 'b:secret c'
+  - admin:secret
+  - read:org:secret
+in
+  many
+    - token:env:secret hunter2
+db
+  - db:secret
+    pass hunter2
+    from:env V
+    deep
+      key hunter2
+    list
+      - hunter2
+  - db:secret[required]
+    pass hunter2
+  - id:secret:default:7
+    name Ann
+  - name Bob
+    db:secret
+    age 5
+copy:alias one
+text:join
+  - token:secret hunter2
+  - b
+";
+        let m = run(doc, &[("V", "hunter2")]);
+        let json = to_json(&Value::Object(m.clone()));
+        assert!(!json.contains("hunter2"), "{}", json);
+        let text = |s: &str| Value::String(s.into());
+        let one = m["one"].as_array().unwrap();
+        assert_eq!(one[0], secret("token:secret hunter2"));
+        assert_eq!(one[1], text("plain text"));
+        // A text in quotes is a text, and a name with nothing after it hides
+        // nothing.
+        assert_eq!(
+            one[8..],
+            [text("quoted (a):secret text"), text("quoted:secret text"), text("a' is 'b:secret c"), text("admin:secret"), text("read:org:secret")]
+        );
+        let db = m["db"].as_array().unwrap();
+        assert_eq!(db[0].as_object().unwrap()["from"], secret("hunter2"));
+        assert_eq!(db[2].as_object().unwrap()["name"], text("Ann"));
+        assert_eq!(db[3].as_object().unwrap()["age"], Value::Int(5));
+        assert_eq!(m["text"], text("[SECRET],b"));
+        // The tree the parser gives is as it was, and so is its text.
+        let parsed = parser::parse(doc);
+        assert_eq!(parsed.root.as_object().unwrap()["one"].as_array().unwrap()[0], text("token:secret hunter2"));
+        let compiled = crate::Synx::compile(doc, false);
+        let back = crate::Synx::decompile(&compiled).unwrap();
+        assert_eq!(parser::parse(&back).root, parsed.root, "{}", back);
+        assert_eq!(run(&back, &[("V", "hunter2")]), m, "{}", back);
+        let quoted = "!active\nl\n  - 'quoted:secret text'\n  - \"quoted:secret it's\"\n";
+        let back = crate::Synx::decompile(&crate::Synx::compile(quoted, false)).unwrap();
+        assert_eq!(run(&back, &[]), run(quoted, &[]), "{}", back);
+        // Without `!active` a marker says nothing.
+        assert!(parser::parse("l\n  - token:secret x\n").metadata.is_empty());
+    }
+
     // S1-05: a secret from the environment is its text.
     #[test]
     fn a_secret_from_the_environment_keeps_its_text() {
@@ -4967,7 +5497,7 @@ mod hardening_tests {
     #[test]
     fn round_keeps_what_does_not_fit_an_integer() {
         let m = run(
-            "!active\nx(float):round nan\ny(float):round inf\nz:round 1000000000000000000000000000000.5\nn:round 2.5\nm:round -2.5\nd:round:2 3.14159\nh:round:400 1.5\n",
+            "!active\nx(float):round nan\ny(float):round inf\nz:round 1000000000000000000000000000000.5\nn:round 2.5\nm:round -2.5\nd:round:2 7.45678\nh:round:400 1.5\n",
             &[],
         );
         assert!(matches!(m["x"], Value::Float(f) if f.is_nan()));
@@ -4975,8 +5505,62 @@ mod hardening_tests {
         assert_eq!(m["z"], Value::Float(1e30));
         assert_eq!(m["n"], Value::Int(3));
         assert_eq!(m["m"], Value::Int(-3));
-        assert_eq!(m["d"], Value::Float(3.14));
+        assert_eq!(m["d"], Value::Float(7.46));
         assert_eq!(m["h"], Value::Float(1.5));
+    }
+
+    // Each byte of a copied text becomes a value of its own in `:split`.
+    #[test]
+    fn copies_of_a_variable_stop_at_the_budget() {
+        let big = "x,".repeat(4096);
+        let doc = |chain: &str, of: &str| {
+            let lines: String = (0..10_000).map(|i| format!("k{}{} {}\n", i, chain, of)).collect();
+            format!("!active\nbig {}\n{}", big, lines)
+        };
+        for (chain, of) in
+            [(":env", "V"), (":env:split", "V"), (":ref:split", "big"), (":alias:split", "big"), (":spam:99999:60:split", "big")]
+        {
+            let m = run(&doc(chain, of), &[("V", &big)]);
+            assert_ne!(m["k0"], Value::String(LIMIT_ERR.into()), "{}", chain);
+            assert_eq!(m["k9999"], Value::String(LIMIT_ERR.into()), "{}", chain);
+        }
+        // `:inherit` copies the text with its `:split`, at any depth.
+        for base in [
+            "  v:split ",
+            "  in\n    v:split:, ",
+            "  l\n    - a 1\n      v:split ",
+            // One text of several is picked before it is split.
+            "  v:random:split\n    - ",
+            "  v:geo:split\n    - US ",
+            "  v:i18n:split\n    en ",
+            "  in\n    v:random:split\n      - ",
+        ] {
+            let children: String = (0..3000).map(|i| format!("c{}:inherit base\n  n 1\n", i)).collect();
+            let m = run(&format!("!active\nbase\n{}{}\n{}", base, big, children), &[]);
+            let items = |v: &Value| to_json(v).matches("\"x\"").count();
+            assert_eq!((items(&m["base"]), items(&m["c0"])), (4096, 4096), "{}", base);
+            assert_eq!(m["c2999"], Value::String(LIMIT_ERR.into()), "{}", base);
+            let kept = m.values().filter(|v| items(v) == 4096).count();
+            assert!(kept < 200, "{} children under {}", kept, base);
+        }
+        // A text of the document itself is split whatever its size.
+        let own = format!("!active\nk:split {}\n", "x,".repeat(700_000));
+        assert_eq!(run(&own, &[])["k"].as_array().unwrap().len(), 700_000);
+        // Any number of ordinary variables.
+        let m = run(&doc(":env", "V"), &[("V", "8080")]);
+        assert_eq!(m["k9999"], Value::Int(8080));
+    }
+
+    // Every special key was tried on every expression by building it anew.
+    #[test]
+    fn calc_among_many_keys_with_a_dash_is_not_quadratic_in_work() {
+        let keys: String = (0..3000).map(|i| format!("a-{} {}\n", i, i % 7)).collect();
+        let calcs: String = (0..3000).map(|i| format!("k{}:calc a-1 + a-2 + a-2999 * {}\n", i, i)).collect();
+        let started = std::time::Instant::now();
+        let m = run(&format!("!active\n{}{}", keys, calcs), &[]);
+        let spent = started.elapsed();
+        assert_eq!(m["k10"], Value::Int(1 + 2 + (2999 % 7) * 10));
+        assert!(spent.as_secs() < 2, "{:?}", spent);
     }
 
     // S1-11: copies are charged to the document.
@@ -5283,10 +5867,15 @@ mod hardening_tests {
             root_as_local.insert(self_key.to_string(), Value::String(expr.clone()));
             // Once as an object under the root, once as the root itself.
             let scope = CalcScope::of(&Value::Object(root.clone()));
+            let special = special_key_positions(&local);
+            let got = substitute_by_place(&expr, &local, self_key, &special, Some(&root), &scope.root_special);
+            assert_eq!(got, reference_calc(&expr, &local, self_key, &root), "by place, round {} expr {:?} local {:?} root {:?}", round, expr, local, root);
             let got = substitute_calc_vars(&expr, &local, self_key, Some(&root), &scope, &LocalCalc::default());
             assert_eq!(got, reference_calc(&expr, &local, self_key, &root), "round {} expr {:?} local {:?} root {:?}", round, expr, local, root);
             let root = root_as_local;
             let scope = CalcScope::of(&Value::Object(root.clone()));
+            let got = substitute_by_place(&expr, &root, self_key, &scope.root_special, None, &scope.root_special);
+            assert_eq!(got, reference_calc(&expr, &root, self_key, &root), "by place, round {} (root) expr {:?} root {:?}", round, expr, root);
             let got = substitute_calc_vars(&expr, &root, self_key, Some(&root), &scope, &LocalCalc::default());
             assert_eq!(got, reference_calc(&expr, &root, self_key, &root), "round {} (root) expr {:?} root {:?}", round, expr, root);
         }
@@ -5401,7 +5990,7 @@ mod hardening_tests {
         let width = 1 + (next() % 5) as usize;
         for _ in 0..width {
             let name = ["a", "b", "c", "x.y", "d\\e", "pass"][(next() % 6) as usize];
-            let secret = if next() % 3 == 0 { ":secret" } else { "" };
+            let secret = if next().is_multiple_of(3) { ":secret" } else { "" };
             match next() % if depth < 3 { 6 } else { 2 } {
                 0 => out.push_str(&format!("{pad}{name}{secret} v{}\n", next() % 9)),
                 1 => out.push_str(&format!("{pad}{name}{secret}:default:d\n")),
@@ -5415,7 +6004,7 @@ mod hardening_tests {
                 _ => {
                     out.push_str(&format!("{pad}{name}{secret}\n"));
                     for _ in 0..1 + next() % 3 {
-                        let head = if next() % 2 == 0 { ":secret" } else { "" };
+                        let head = if next().is_multiple_of(2) { ":secret" } else { "" };
                         out.push_str(&format!("{pad}  - token{head} t{}\n", next() % 9));
                         secret_document(next, depth + 1, indent + 4, out);
                     }
@@ -5465,7 +6054,10 @@ mod hardening_tests {
     #[test]
     fn a_metadata_path_leads_to_its_object() {
         let mut root = parser::parse("a\n  b\n    c 1\nl\n  - k 1\n    in\n      deep 2\n  - plain\nx.y\n  z 3\ns 5\n").root;
-        let at = |root: &mut Value, path: &str| object_at_path_mut(root, path).map(|m| m.keys().cloned().collect::<Vec<_>>());
+        let at = |root: &mut Value, path: &str| match place_at_path_mut(root, path) {
+            Some(Place::Object(map)) => Some(map.keys().cloned().collect::<Vec<_>>()),
+            _ => None,
+        };
         assert_eq!(at(&mut root, ""), Some(vec!["a".into(), "l".into(), "x.y".into(), "s".into()]));
         assert_eq!(at(&mut root, "a.b"), Some(vec!["c".to_string()]));
         assert_eq!(at(&mut root, "l.#0"), Some(vec!["k".into(), "in".into()]));
@@ -5585,6 +6177,7 @@ mod hardening_tests {
     // target is the secret.
     #[test]
     fn a_spam_error_does_not_quote_a_secret() {
+        let _serialized = tests::SPAM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         clear_spam_buckets();
         let doc = "!active\nsx1_spam_secret:spam:1:60:secret hunter2\nsx1_spam_open:spam:1:60 visible\n";
         let first = run(doc, &[]);
@@ -5669,5 +6262,335 @@ mod hardening_tests {
         let m = run_in("!active\nid:once\n", &[], Some(&base));
         assert!(matches!(&m["id"], Value::String(s) if s.len() == 36));
         assert!(base.join(".synx.lock").is_dir());
+    }
+
+    // B-089, the other half: a hard link needs no right to create and is a
+    // plain file by its type.
+    #[test]
+    fn once_leaves_a_hard_linked_lock_file_alone() {
+        let base = dir("sx1_once_hard_base");
+        let outside = dir("sx1_once_hard_outside").join("target.txt");
+        std::fs::write(&outside, "token s3cr3t-outside\n").unwrap();
+        let link = base.join(".synx.lock");
+        let _ = std::fs::remove_file(&link);
+        std::fs::hard_link(&outside, &link).unwrap();
+        for _ in 0..2 {
+            let m = run_in("!active\ntoken:once\nx;touch:once\n", &[], Some(&base));
+            assert!(matches!(&m["token"], Value::String(s) if s.len() == 36), "{:?}", m["token"]);
+        }
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "token s3cr3t-outside\n");
+
+        // Once the other name is gone it is the folder's own file again.
+        std::fs::remove_file(&outside).unwrap();
+        let m = run_in("!active\ntoken:once\nfresh:once\n", &[], Some(&base));
+        assert_eq!(m["token"], Value::String("s3cr3t-outside".into()));
+        assert!(std::fs::read_to_string(&link).unwrap().contains("fresh "));
+    }
+
+    /// A link to a directory, by whatever means needs no special right.
+    fn link_dir(target: &std::path::Path, link: &std::path::Path) -> bool {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(target, link).is_ok();
+        #[cfg(windows)]
+        return std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .is_ok_and(|o| o.status.success());
+    }
+
+    // B-090: any part of the way to a package's file may be a link that a
+    // cloned repository ships; `:include` does not follow one out of the base
+    // directory, and no more does `!use`.
+    #[test]
+    fn a_package_linked_from_outside_loads_only_from_a_directory_the_host_chose() {
+        let top = dir("sx1_use_link");
+        let outside = top.join("outside/@x/y");
+        std::fs::create_dir_all(outside.join("src")).unwrap();
+        std::fs::write(outside.join("src/main.synx"), "token outside-value\n").unwrap();
+        std::fs::write(outside.join("synx-pkg.synx"), "name @x/y\nmain src/main.synx\n").unwrap();
+        let doc = "!active\n!use @x/y as p\nk 1\n";
+        let load = |base: &std::path::Path, packages_path: Option<String>| {
+            let mut r = parse(doc);
+            let opts = Options {
+                env: Some(HashMap::new()),
+                base_path: Some(base.to_string_lossy().into_owned()),
+                packages_path,
+                ..Default::default()
+            };
+            resolve(&mut r, &opts);
+            r.root.as_object().unwrap().get("p").cloned()
+        };
+
+        // The packages folder, the scope, the package, and the folder in it.
+        for (n, (link, target)) in [
+            ("synx_packages", "outside"),
+            ("synx_packages/@x", "outside/@x"),
+            ("synx_packages/@x/y", "outside/@x/y"),
+            ("synx_packages/@x/y/src", "outside/@x/y/src"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base = top.join(format!("base{}", n));
+            let link = base.join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            if !link_dir(&top.join(target), &link) {
+                return;
+            }
+            // The message names the package, not a path of this machine.
+            assert_eq!(
+                load(&base, None),
+                Some(Value::String("INCLUDE_ERR: SECURITY: package path escapes base directory: '@x/y'".into())),
+                "{:?}",
+                link
+            );
+            for chosen in ["synx_packages".to_string(), base.join("synx_packages").to_string_lossy().into_owned()] {
+                let p = load(&base, Some(chosen)).expect("the host chose the directory");
+                assert_eq!(p.as_object().unwrap()["token"], Value::String("outside-value".into()));
+            }
+        }
+
+        // A link that stays inside is no escape, and neither is a base that
+        // is itself reached through one.
+        let base = top.join("inside");
+        std::fs::create_dir_all(base.join("vendor")).unwrap();
+        std::fs::create_dir_all(base.join("synx_packages/@x")).unwrap();
+        std::fs::create_dir_all(base.join("vendor/y/src")).unwrap();
+        std::fs::write(base.join("vendor/y/src/main.synx"), "token inside-value\n").unwrap();
+        assert!(link_dir(&base.join("vendor/y"), &base.join("synx_packages/@x/y")));
+        assert!(link_dir(&base, &top.join("alias")));
+        for base in [base, top.join("alias")] {
+            let p = load(&base, None).expect("the package lies in the base directory");
+            assert_eq!(p.as_object().unwrap()["token"], Value::String("inside-value".into()));
+        }
+        // A package that is not there is still nothing at all.
+        assert_eq!(load(&top.join("outside"), None), None);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    #[test]
+    fn a_manifest_gives_its_first_usable_line() {
+        let m = PackageManifest::read("name @x/y\n  main ../../etc/passwd\n main C:/x.synx\nentry src/a.synx\nmain src/b.synx\n");
+        assert_eq!(m.main.as_deref(), Some("src/a.synx"));
+        assert_eq!(PackageManifest::read("maintainer someone\n").main, None);
+        #[cfg(feature = "wasm")]
+        {
+            let m = PackageManifest::read("main /abs/x.wasm\npermissions env_read, network\npermissions fs_read\nwasm lib/p.wasm\n");
+            assert!(m.is_marker_package);
+            assert_eq!(m.wasm.as_deref(), Some("lib/p.wasm"));
+            let caps = m.capabilities.unwrap();
+            assert!(caps.env_read && caps.network && !caps.fs_read);
+            assert!(!PackageManifest::read("wasm lib/p.wasm\n").is_marker_package);
+        }
+    }
+
+    // An error is left readable under `:secret`, so it may not quote what the
+    // key held: `:watch` named the path `:env` had read from a variable,
+    // `:calc` the piece of it that is no number — and a key inside a
+    // `:secret` group quoted its value whatever failed.
+    #[test]
+    fn no_error_quotes_a_secret() {
+        let _serialized = tests::SPAM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        clear_spam_buckets();
+        let env = [("V", "../hunter2"), ("F", "hunter2"), ("N", "12.34.56"), ("Q", "2 + '"), ("G", "7 7")];
+        let doc = "!active
+up:secret:env:watch V
+file:secret:env:watch F
+number:secret:env:calc N
+word:secret:env:calc F
+quote:secret:env:calc Q
+two:secret:env:calc G
+group:secret
+  file:env:watch F
+  word:env:calc F
+  sum:calc 12.34.56
+  pin[min:1000] 777
+  top[max:1000] 7777
+  spam:spam:1:60 hunter2
+  deep
+    word:env:calc F
+";
+        let run_doc = || {
+            let m = run(doc, &env);
+            to_json(&Value::Object(m))
+        };
+        run_doc();
+        let json = run_doc();
+        for quoted in ["hunter2", "12.34", "777", "'h'", "'\''", "'7'"] {
+            assert!(!json.contains(quoted), "{} in {}", quoted, json);
+        }
+        for said in [
+            r#""up":"WATCH_ERR: SECURITY: path traversal detected: '[SECRET]'""#,
+            r#""file":"WATCH_ERR: file not found: [SECRET]""#,
+            r#""number":"CALC_ERR: SYNX :calc — invalid number: '[SECRET]'""#,
+            r#""word":"CALC_ERR: SYNX :calc — unexpected character: '[SECRET]' in expression""#,
+            r#""pin":"CONSTRAINT_ERR: 'pin' value [SECRET] is below min 1000""#,
+            r#""top":"CONSTRAINT_ERR: 'top' value [SECRET] exceeds max 1000""#,
+            r#""spam":"SPAM_ERR: '[SECRET]' exceeded 1 calls per 60s""#,
+        ] {
+            assert!(json.contains(said), "{} not in {}", said, json);
+        }
+
+        // Nothing is hidden beside the group.
+        let m = run("!active\nx:env:watch F\nn:calc 1.2.3\n", &env);
+        assert_eq!(m["x"], Value::String("WATCH_ERR: file not found: hunter2".into()));
+        assert_eq!(m["n"], Value::String("CALC_ERR: SYNX :calc — invalid number: '1.2.3'".into()));
+        clear_spam_buckets();
+    }
+
+    // A value under `:secret` is hidden when it is taken for a path as well.
+    #[test]
+    fn no_error_quotes_a_path_under_secret() {
+        let d = dir("secret-path");
+        std::fs::create_dir_all(d.join("hunter2dir")).unwrap();
+        std::fs::write(d.join("hunter2.bin"), [0xff, 0xfe]).unwrap();
+        // Everything in a file included under `:secret` is secret, an error
+        // of its own included.
+        std::fs::write(
+            d.join("creds.synx"),
+            "!active\nfile:include hunter2\ntext:watch hunter2\npin:calc 12.34.56\ntop[max:10] 7777\nin\n  deep:watch hunter2\nmore:include more.synx\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("more.synx"), "!active\npin:calc 12.34.56\n").unwrap();
+        std::fs::write(d.join("hunter2loop.synx"), "!active\nx:secret:include hunter2loop.synx\n").unwrap();
+        let mut doc = String::from("!active\n");
+        let paths = [
+            "hunter2", "hunter2'", "'hunter2", "it's hunter2", "../hunter2", "/hunter2", "\\hunter2", "C:/hunter2",
+            "hunter2dir", "hunter2.bin", "hunter2|x",
+        ];
+        for (i, path) in paths.iter().enumerate() {
+            for marker in ["include", "import", "watch"] {
+                doc.push_str(&format!("a{i}{marker}:secret:{marker} {path}\nb{i}{marker}:{marker}:secret {path}\n"));
+                doc.push_str(&format!("g{i}{marker}:secret\n  x:{marker} {path}\n  l\n    - y:{marker} {path}\n      z 1\n"));
+            }
+        }
+        doc.push_str("db:secret:include creds.synx\nfrom {pin:db} {file:db}\nin:secret\n  db:include creds.synx\nloop:include hunter2loop.synx\n");
+        let m = run_in(&doc, &[], Some(&d));
+        let json = to_json(&Value::Object(m.clone()));
+        for quoted in ["hunter2", "12.34", "7777"] {
+            assert!(!json.contains(quoted), "{} in {}", quoted, json);
+        }
+        let said = |key: &str| m[key].as_str().unwrap().to_string();
+        assert_eq!(said("a0include"), "INCLUDE_ERR: file not found: [SECRET]");
+        assert_eq!(said("a1watch"), "WATCH_ERR: file not found: [SECRET]");
+        assert_eq!(said("a4include"), "INCLUDE_ERR: SECURITY: path traversal detected: '[SECRET]'");
+        assert_eq!(said("a5watch"), "WATCH_ERR: SECURITY: rooted paths are not allowed: '[SECRET]'");
+        assert_eq!(said("a8watch"), "WATCH_ERR: not a file: [SECRET]");
+        assert_eq!(said("a9include"), "INCLUDE_ERR: file is not valid UTF-8: [SECRET]");
+        assert_eq!(m["loop"].as_object().unwrap()["x"], Value::String("INCLUDE_ERR: circular include: '[SECRET]'".into()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Resolve `text` in a folder whose package `@t/m` is `wasm`.
+    #[cfg(feature = "wasm")]
+    fn run_with_module(name: &str, text: &str, wasm: &[u8]) -> Map {
+        let base = dir(name);
+        let package = base.join("synx_packages/@t/m");
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::write(package.join("synx-pkg.synx"), "name @t/m\ntype markers\n").unwrap();
+        std::fs::write(package.join("src/main.wasm"), wasm).unwrap();
+        let out = run_in(&format!("!active\n!use @t/m\n{}", text), &[("V", "hunter2")], Some(&base));
+        let _ = std::fs::remove_dir_all(&base);
+        out
+    }
+
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn a_module_never_sees_a_secret() {
+        use crate::wasm::assembled::{module, Apply};
+        let echo = module(r#"["echo"]"#, 0, Apply::Echo);
+        let doc = "own:echo:secret hunter2
+env:echo:env:secret V
+default:echo:x:secret:env:default:hunter2 NONE
+colon:echo:secret:env:default:hunter2:hunter2 NONE
+group:secret
+  plain:echo hunter2
+  env:echo:env V
+  default:echo:env:default:hunter2 NONE
+open:echo:y:env:default:visible NONE
+";
+        let m = run_with_module("sx1_wasm_secret", doc, &echo);
+        let json = to_json(&Value::Object(m.clone()));
+        assert!(!json.contains("hunter2"), "{}", json);
+        // It was asked all the same, and hears what is no secret.
+        let heard = |v: &Value| v.as_object().unwrap()["args"].clone();
+        let list = |items: &[&str]| Value::Array(items.iter().map(|s| Value::String(s.to_string())).collect());
+        assert_eq!(heard(&m["default"]), list(&["x", "secret", "env", "default", "[SECRET]"]));
+        assert_eq!(heard(&m["open"]), list(&["y", "env", "default", "visible"]));
+        assert_eq!(m["open"].as_object().unwrap()["value"], Value::String("visible".into()));
+        assert_eq!(m["env"].as_object().unwrap()["value"], Value::String("[SECRET]".into()));
+    }
+
+    // One call of a module is limited; a document makes as many as it has keys.
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn what_modules_do_for_one_document_is_limited() {
+        use crate::wasm::assembled::{module, Apply};
+        // 200 000 bytes a key: the budget is 64 MiB.
+        let answer = format!(r#"{{"value":"{}"}}"#, "x".repeat(200_000));
+        let keys = |marker: &str, n: usize| (0..n).map(|i| format!("k{}:{} 1\n", i, marker)).collect::<String>();
+        let m = run_with_module("sx1_wasm_big", &keys("big", 400), &module(r#"["big"]"#, 0, Apply::Answer(&answer)));
+        assert!(matches!(&m["k300"], Value::String(s) if s.len() == 200_000));
+        assert_eq!(m["k399"], Value::String(LIMIT_ERR.into()));
+
+        // Fuel is shared by all of them, and starts afresh with the next one.
+        RESOLVE_STATE.with(|s| {
+            *s.borrow_mut() = ResolveState { depth: 1, fuel: MAX_RESOLVE_FUEL - 1_000_000, ..Default::default() }
+        });
+        let spin = module(r#"["spin"]"#, 0, Apply::Spin);
+        let m = run_with_module("sx1_wasm_spin", &keys("spin", 3), &spin);
+        RESOLVE_STATE.with(|s| s.borrow_mut().depth = 0);
+        assert!(matches!(&m["k0"], Value::String(s) if s.starts_with("WASM_ERR:")), "{:?}", m["k0"]);
+        assert_eq!(m["k2"], Value::String(LIMIT_ERR.into()));
+        let m = run_with_module("sx1_wasm_spin", &keys("spin", 3), &spin);
+        assert!(matches!(&m["k2"], Value::String(s) if s.starts_with("WASM_ERR:")));
+    }
+
+    // What `!use` reads counts like what `:include` reads, and its alias is a
+    // key like any other.
+    #[test]
+    fn using_packages_is_limited_like_including_files() {
+        let base = dir("sx1_use_limits");
+        let package = base.join("synx_packages/@x/y");
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::write(package.join("src/main.synx"), "a 1\n").unwrap();
+
+        let m = run_in("!active\n!use @x/y as __proto__\n!use @x/y as constructor\n!use @x/y as p\nk 1\n", &[], Some(&base));
+        assert_eq!(m.keys().collect::<Vec<_>>(), ["k", "p"]);
+
+        // Lines past the cap are not acted on; each cost several disk lookups.
+        let uses = |n: usize| (0..n).map(|i| format!("!use @x/none{}\n", i)).collect::<String>();
+        let m = run_in(&format!("!active\n{}!use @x/y as p\n", uses(4095)), &[], Some(&base));
+        assert!(m.contains_key("p"));
+        let m = run_in(&format!("!active\n{}!use @x/y as p\n", uses(4096)), &[], Some(&base));
+        assert!(!m.contains_key("p"));
+
+        // The manifest takes from the same budget as the documents.
+        let manifest = format!("main src/main.synx\n#{}\n", "x".repeat(9 << 20));
+        std::fs::write(package.join("synx-pkg.synx"), manifest).unwrap();
+        let m = run_in(&format!("!active\n{}", (0..9).map(|i| format!("!use @x/y as p{}\n", i)).collect::<String>()), &[], Some(&base));
+        let spent = RESOLVE_STATE.with(|s| s.borrow().read_bytes);
+        assert!(spent <= MAX_RESOLVE_READ_BYTES && spent > 7 * (9 << 20), "{}", spent);
+        assert_eq!(m.len(), 9);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_read_stops_at_the_budget() {
+        let base = dir("sx1_read_budget");
+        let file = base.join("f");
+        std::fs::write(&file, "12345").unwrap();
+        let spend = |spent: usize| RESOLVE_STATE.with(|s| s.borrow_mut().read_bytes = spent);
+        spend(MAX_RESOLVE_READ_BYTES - 5);
+        assert_eq!(read_budgeted(&file, "f").as_deref(), Ok("12345"));
+        assert_eq!(read_budgeted(&file, "f").unwrap_err(), format!("read budget ({} bytes) exceeded", MAX_RESOLVE_READ_BYTES));
+        spend(0);
+        assert_eq!(read_budgeted(&base, "d").unwrap_err(), "not a file: d");
+        assert_eq!(read_budgeted(&base.join("no"), "no").unwrap_err(), "file not found: no");
+        std::fs::write(&file, [0xff, 0xfe]).unwrap();
+        assert_eq!(read_budgeted(&file, "f").unwrap_err(), "file is not valid UTF-8: f");
+        spend(0);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

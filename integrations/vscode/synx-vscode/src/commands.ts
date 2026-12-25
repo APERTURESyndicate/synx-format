@@ -4,7 +4,22 @@
 
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { parseSynx, resolveToObject, serializeToSynx, jsonToSynx } from './parser';
+import { toJson, freeze, fromJson } from './engine';
+
+/**
+ * Write a command's result next to its source. A file that is already there is
+ * replaced only on a yes: `package.synx` sits beside `package.json`.
+ */
+async function writeBeside(uri: vscode.Uri, text: string): Promise<boolean> {
+  const exists = await vscode.workspace.fs.stat(uri).then(() => true, () => false);
+  if (exists) {
+    const answer = await vscode.window.showWarningMessage(
+      `${path.basename(uri.fsPath)} already exists. Replace it?`, { modal: true }, 'Replace');
+    if (answer !== 'Replace') return false;
+  }
+  await vscode.workspace.fs.writeFile(uri, Buffer.from(text, 'utf-8'));
+  return true;
+}
 
 // ─── Convert SYNX → JSON ────────────────────────────────────────────────────
 
@@ -17,15 +32,19 @@ export function registerConvertToJson(ctx: vscode.ExtensionContext): void {
         return;
       }
 
-      const doc = parseSynx(editor.document.getText());
-      const obj = resolveToObject(doc);
-      const json = JSON.stringify(obj, null, 2);
+      let json: string;
+      try {
+        json = toJson(editor.document.getText()).json;
+      } catch (err) {
+        vscode.window.showErrorMessage(`SYNX: ${err instanceof Error ? err.message : err}`);
+        return;
+      }
 
       const synxPath = editor.document.uri.fsPath;
-      const jsonPath = synxPath.replace(/\.synx$/, '.json');
+      const jsonPath = synxPath.replace(/\.synx$/i, '') + '.json';
 
       const uri = vscode.Uri.file(jsonPath);
-      await vscode.workspace.fs.writeFile(uri, Buffer.from(json, 'utf-8'));
+      if (!(await writeBeside(uri, json))) return;
       const jsonDoc = await vscode.workspace.openTextDocument(uri);
       await vscode.window.showTextDocument(jsonDoc, { viewColumn: vscode.ViewColumn.Beside });
       vscode.window.showInformationMessage(`Saved: ${path.basename(jsonPath)}`);
@@ -47,17 +66,17 @@ export function registerConvertFromJson(ctx: vscode.ExtensionContext): void {
       const text = editor.document.getText();
       let synxText: string;
       try {
-        synxText = jsonToSynx(text);
-      } catch {
-        vscode.window.showErrorMessage('Invalid JSON');
+        synxText = fromJson(text);
+      } catch (err) {
+        vscode.window.showErrorMessage(`Cannot convert: ${err instanceof Error ? err.message : err}`);
         return;
       }
 
       const jsonPath = editor.document.uri.fsPath;
-      const synxPath = jsonPath.replace(/\.json$/, '.synx');
+      const synxPath = jsonPath.replace(/\.json$/i, '') + '.synx';
 
       const uri = vscode.Uri.file(synxPath);
-      await vscode.workspace.fs.writeFile(uri, Buffer.from(synxText, 'utf-8'));
+      if (!(await writeBeside(uri, synxText))) return;
       const synxDoc = await vscode.workspace.openTextDocument(uri);
       await vscode.window.showTextDocument(synxDoc, { viewColumn: vscode.ViewColumn.Beside });
       vscode.window.showInformationMessage(`Saved: ${path.basename(synxPath)}`);
@@ -76,15 +95,19 @@ export function registerFreeze(ctx: vscode.ExtensionContext): void {
         return;
       }
 
-      const doc = parseSynx(editor.document.getText());
-      const obj = resolveToObject(doc);
-      const frozen = '!static\n' + serializeToSynx(obj, 0);
+      let frozen: string;
+      try {
+        frozen = freeze(editor.document.getText());
+      } catch (err) {
+        vscode.window.showErrorMessage(`SYNX: ${err instanceof Error ? err.message : err}`);
+        return;
+      }
 
       const synxPath = editor.document.uri.fsPath;
-      const frozenPath = synxPath.replace(/\.synx$/, '.static.synx');
+      const frozenPath = synxPath.replace(/\.synx$/i, '') + '.static.synx';
 
       const uri = vscode.Uri.file(frozenPath);
-      await vscode.workspace.fs.writeFile(uri, Buffer.from(frozen, 'utf-8'));
+      if (!(await writeBeside(uri, frozen))) return;
       const frozenDoc = await vscode.workspace.openTextDocument(uri);
       await vscode.window.showTextDocument(frozenDoc, { viewColumn: vscode.ViewColumn.Beside });
       vscode.window.showInformationMessage(`Frozen: ${path.basename(frozenPath)}`);
@@ -137,12 +160,10 @@ export function registerPreview(ctx: vscode.ExtensionContext): void {
 
 function updatePreview(panel: vscode.WebviewPanel, doc: vscode.TextDocument): void {
   try {
-    const parsed = parseSynx(doc.getText());
-    const obj = resolveToObject(parsed);
-    const json = JSON.stringify(obj, null, 2);
-    panel.webview.html = getPreviewHtml(json, parsed.mode);
+    const { json, mode } = toJson(doc.getText());
+    panel.webview.html = getPreviewHtml(json, mode);
   } catch (err) {
-    panel.webview.html = getPreviewHtml(`Error: ${err}`, 'error');
+    panel.webview.html = getPreviewHtml(err instanceof Error ? err.message : String(err), 'error');
   }
 }
 

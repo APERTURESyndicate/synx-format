@@ -43,5 +43,4 @@ export default function App() {
 
 ## See also
 
-- Long-context + anchors: [`docs/guides/long-context-synx.md`](../../../docs/guides/long-context-synx.md)
 - SYNX-Adapter (packing & tool helpers): [`integrations/ai/synx-adapter/README.md`](../../ai/synx-adapter/README.md)

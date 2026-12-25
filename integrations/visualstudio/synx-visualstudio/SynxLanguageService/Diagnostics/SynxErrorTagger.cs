@@ -39,7 +39,7 @@ namespace SynxLanguageService.Diagnostics
             "secret", "default", "unique", "include", "import", "geo",
             "template", "split", "join", "clamp", "round", "map", "format",
             "fallback", "once", "version", "watch", "spam", "prompt",
-            "vision", "audio"
+            "vision", "audio", "replace", "sort", "sum"
         };
         private static readonly HashSet<string> KnownConstraints = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -53,11 +53,13 @@ namespace SynxLanguageService.Diagnostics
         {
             "space", "pipe", "dash", "dot", "semi", "tab", "slash"
         };
-        private static readonly HashSet<string> ArgMarkers = new(StringComparer.OrdinalIgnoreCase)
+        // How many of the following chain segments are a marker's arguments.
+        private static readonly Dictionary<string, int> ArgCounts = new(StringComparer.OrdinalIgnoreCase)
         {
-            "inherit", "default", "map", "round", "clamp", "format",
-            "version", "fallback", "watch", "i18n", "include", "import",
-            "spam", "prompt"
+            { "calc", 1 }, { "map", 1 }, { "round", 1 }, { "format", 1 }, { "fallback", 1 }, { "watch", 1 },
+            { "i18n", 1 }, { "include", 1 }, { "import", 1 }, { "prompt", 1 }, { "split", 1 }, { "join", 1 },
+            { "sort", 1 }, { "once", 1 },
+            { "clamp", 2 }, { "replace", 2 }, { "spam", 2 }, { "version", 2 }
         };
 
         public SynxErrorTagger(ITextBuffer buffer)
@@ -77,11 +79,12 @@ namespace SynxLanguageService.Diagnostics
             var text = snapshot.GetText();
             var parsed = SynxParser.Parse(text);
             var lines = text.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
+            var kinds = SynxParser.LineKinds(lines);
 
             for (int i = 0; i < lines.Length; i++)
             {
                 var line = lines[i];
-                if (string.IsNullOrWhiteSpace(line)) continue;
+                if (kinds[i] != LineKind.Code || string.IsNullOrWhiteSpace(line)) continue;
 
                 var snapshotLine = snapshot.GetLineFromLineNumber(i);
 
@@ -379,21 +382,25 @@ namespace SynxLanguageService.Diagnostics
             var result = new HashSet<int>();
             for (int i = 0; i < markers.Count; i++)
             {
+                if (result.Contains(i)) continue;
                 var marker = markers[i];
-                if (!ArgMarkers.Contains(marker)) continue;
 
-                if (marker.Equals("inherit", StringComparison.OrdinalIgnoreCase))
+                // `default` takes the rest of the chain (an address keeps its
+                // colons); `inherit` takes parent names up to the next marker.
+                bool inherit = marker.Equals("inherit", StringComparison.OrdinalIgnoreCase);
+                if (inherit || marker.Equals("default", StringComparison.OrdinalIgnoreCase))
                 {
                     for (int j = i + 1; j < markers.Count; j++)
                     {
-                        if (KnownMarkers.Contains(markers[j])) break;
+                        if (inherit && KnownMarkers.Contains(markers[j])) break;
                         result.Add(j);
                     }
                     continue;
                 }
 
-                if (i + 1 < markers.Count && !KnownMarkers.Contains(markers[i + 1]))
-                    result.Add(i + 1);
+                if (!ArgCounts.TryGetValue(marker, out var count)) continue;
+                for (int j = i + 1; j <= i + count && j < markers.Count; j++)
+                    result.Add(j);
             }
             return result;
         }

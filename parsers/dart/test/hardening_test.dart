@@ -146,6 +146,15 @@ void main() {
           '"g":"CONSTRAINT_ERR: \'g\' does not match pattern /\\\\bfoo\\\\b/","r":"y"}');
     });
 
+    test('what only matches the empty string is repeated once', () {
+      expect(
+          active('a[pattern:a(?:){4000000000}b] zz\nb[pattern:^(?:|){4000000000}\$] zz\n'
+              'c[pattern:^(?:^){4000000000}a] zz\nd[pattern:a(?:){4000000000}b] ab\n'),
+          '{"a":"CONSTRAINT_ERR: \'a\' does not match pattern /a(?:){4000000000}b/",'
+          '"b":"CONSTRAINT_ERR: \'b\' does not match pattern /^(?:|){4000000000}\$/",'
+          '"c":"CONSTRAINT_ERR: \'c\' does not match pattern /^(?:^){4000000000}a/","d":"ab"}');
+    });
+
     test('a pattern that backtracks elsewhere answers in linear time (B-079)', () {
       final re = SynxPattern.compile(r'^(a|aa)+$')!;
       final sw = Stopwatch()..start();

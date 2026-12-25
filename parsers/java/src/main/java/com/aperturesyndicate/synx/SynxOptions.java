@@ -15,6 +15,8 @@ public final class SynxOptions {
     public Map<String, SynxMarkerFn> markerFns = new HashMap<>();
     /** Internal counter — do not set manually. */
     public int includeDepth;
+    /** The document is included under {@code :secret}, so every value in it is one. */
+    boolean inSecret;
 
     public SynxOptions() {}
 }

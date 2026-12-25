@@ -301,7 +301,7 @@ std::vector<const std::pair<std::string, V>*> sorted_entries(const IndexMap<V>& 
 
 // ─── Value encode / decode ──────────────────────────────────────────────────
 
-void encode_value(std::vector<uint8_t>& out, const Value& v, const StringTable& st) {
+void encode_value(std::vector<uint8_t>& out, const Value& v, const StringTable& st, bool in_order) {
     switch (v.kind()) {
         case Value::Kind::Null: out.push_back(TAG_NULL); return;
         case Value::Kind::Bool: out.push_back(*v.as_bool() ? TAG_TRUE : TAG_FALSE); return;
@@ -325,16 +325,21 @@ void encode_value(std::vector<uint8_t>& out, const Value& v, const StringTable& 
             const Array& a = *v.as_array();
             out.push_back(TAG_ARRAY);
             encode_varint(out, a.size());
-            for (const auto& item : a) encode_value(out, item, st);
+            for (const auto& item : a) encode_value(out, item, st, in_order);
             return;
         }
         case Value::Kind::Object: {
             out.push_back(TAG_OBJECT);
-            std::vector<const Pair*> entries = sorted_entries(*v.as_object());
+            std::vector<const Pair*> entries;
+            if (in_order) {
+                for (const auto& p : *v.as_object()) entries.push_back(&p);
+            } else {
+                entries = sorted_entries(*v.as_object());
+            }
             encode_varint(out, entries.size());
             for (const Pair* p : entries) {
                 encode_varint(out, st.get(p->key));
-                encode_value(out, p->value, st);
+                encode_value(out, p->value, st, in_order);
             }
             return;
         }
@@ -671,10 +676,21 @@ bool inflate_raw(const uint8_t* in, size_t in_len, size_t expected, std::vector<
 
 namespace detail {
 
+// What is resolved after it is read back needs its `!include` lines and its
+// order whether or not a key of its own has a marker: `{name:base}` was left as
+// text, and `a {b}` / `b {c}` / `c 1`, sorted differently, came to something else.
+bool is_unresolved_active(const ParseResult& r, bool resolved) noexcept {
+    return !resolved && r.mode == Mode::Active;
+}
+
+bool has_meta_section(const ParseResult& r, bool resolved) noexcept {
+    return !resolved && (!r.metadata.empty() || (is_unresolved_active(r, resolved) && !r.includes.empty()));
+}
+
 std::vector<uint8_t> encode_synxb_payload(const ParseResult& result, bool resolved) {
     StringTable st;
     st.collect_value(result.root);
-    const bool has_meta = !resolved && !result.metadata.empty();
+    const bool has_meta = has_meta_section(result, resolved);
     if (has_meta) {
         st.collect_metadata(result.metadata);
         st.collect_includes(result.includes);
@@ -683,7 +699,7 @@ std::vector<uint8_t> encode_synxb_payload(const ParseResult& result, bool resolv
     std::vector<uint8_t> payload;
     payload.reserve(1024);
     st.encode(payload);
-    encode_value(payload, result.root, st);
+    encode_value(payload, result.root, st, has_meta || is_unresolved_active(result, resolved));
     if (has_meta) {
         encode_metadata(payload, result.metadata, st);
         encode_includes(payload, result.includes, st);
@@ -695,7 +711,7 @@ uint8_t synxb_flags(const ParseResult& result, bool resolved) noexcept {
     uint8_t flags = 0;
     if (result.mode == Mode::Active) flags |= FLAG_ACTIVE;
     if (result.locked) flags |= FLAG_LOCKED;
-    if (!resolved && !result.metadata.empty()) flags |= FLAG_HAS_META;
+    if (has_meta_section(result, resolved)) flags |= FLAG_HAS_META;
     if (resolved) flags |= FLAG_RESOLVED;
     if (result.tool) flags |= FLAG_TOOL;
     if (result.schema) flags |= FLAG_SCHEMA;

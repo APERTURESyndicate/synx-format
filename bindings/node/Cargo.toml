@@ -1,10 +1,11 @@
 [package]
 name = "synx-node"
-version = "3.8.1"
+version = "3.8.2"
 edition = "2021"
 authors = ["APERTURESyndicate <support@aperturesyndicate.com>"]
 description = "SYNX Node.js native addon via napi-rs"
 license = "MIT"
+repository = "https://github.com/APERTURESyndicate/synx-format"
 
 [lib]
 crate-type = ["cdylib"]

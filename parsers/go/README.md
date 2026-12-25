@@ -26,9 +26,15 @@ Targets:
 ## Quick start
 
 ```bash
-go get github.com/aperturesyndicate/synx
-go test ./...
+git clone https://github.com/APERTURESyndicate/synx-format
+# in your module:
+go mod edit -require=github.com/aperturesyndicate/synx@v0.0.0 -replace=github.com/aperturesyndicate/synx=../synx-format/parsers/go
 ```
+
+`go get github.com/aperturesyndicate/synx` does not work: the module path names a
+repository that does not exist, so the module is used from a checkout through a
+`replace` directive (point it at wherever you cloned). Run `go test ./...` in
+`synx-format/parsers/go`.
 
 ```go
 package main

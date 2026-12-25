@@ -43,6 +43,14 @@ std::string format_primitive(const Value& v) {
 
 } // namespace
 
+std::string stringify_in_order(const Value& val) {
+    const Object* map = val.as_object();
+    if (!map) return format_primitive(val);
+    std::string out;
+    detail::write_synx_object(out, *map, 0, 0, true);
+    return out;
+}
+
 std::string stringify(const Value& val) {
     const Object* map = val.as_object();
     if (!map) return format_primitive(val);

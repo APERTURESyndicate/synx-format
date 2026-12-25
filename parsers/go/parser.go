@@ -96,6 +96,7 @@ type listState struct {
 	stackIdx int
 	parent   *Object
 	pos      int // position of key in parent, -1 until known
+	secret   bool
 }
 
 // parsedLine is one key line; every string is a slice of the line.
@@ -115,6 +116,30 @@ type parser struct {
 	metaPath      string
 	metaPathValid bool
 	result        ParseResult
+	// pathBytes: bytes of the metadata paths ever filed.
+	pathBytes int
+}
+
+// maxMetadataPathBytes caps the paths declarations are filed under.
+//
+// safety: every object with declarations keeps its whole path, so one 1 MiB
+// key above a thousand marked groups asked for a gigabyte.
+const maxMetadataPathBytes = 4 * MaxInputBytes
+
+// hasMetaRoom: does a declaration at the current path still fit?
+func (p *parser) hasMetaRoom() bool {
+	path := p.currentPath()
+	_, filed := p.result.Metadata.levels[path]
+	return filed || p.pathBytes+len(path) <= maxMetadataPathBytes
+}
+
+// declare files `meta` for `key` under the current path.
+func (p *parser) declare(key string, meta Meta) {
+	path := p.currentPath()
+	if _, filed := p.result.Metadata.levels[path]; !filed {
+		p.pathBytes += len(path)
+	}
+	p.result.Metadata.level(path).Set(key, meta)
 }
 
 func (p *parser) push(f stackFrame) {
@@ -375,12 +400,44 @@ func Parse(text string) ParseResult {
 						// and thrown away: `- token:secret abc` stayed in the
 						// clear and `- host:env H` kept the variable's name.
 						if headMeta != nil {
-							r.Metadata.level(p.currentPath()).Set(headKey, *headMeta)
+							if !p.hasMetaRoom() {
+								// Over the budget: the item goes with its
+								// declarations, not without them.
+								p.pop()
+								av.V = av.V[:itemIdx]
+								parent.pairs[list.pos].Value = av
+								r.Truncated = true
+								break
+							}
+							p.declare(headKey, *headMeta)
 						}
 					}
 				} else {
+					var secret *parsedLine
+					if r.Mode == ModeActive {
+						secret = secretItem(valStr)
+					}
+					itemIdx := len(av.V)
 					av.V = append(av.V, cast(valStr))
 					parent.pairs[list.pos].Value = av
+					if secret != nil {
+						p.push(stackFrame{indent: indent, kind: frameListItem, key: list.key,
+							itemIdx: itemIdx, parent: list.stackIdx})
+						if !p.hasMetaRoom() {
+							p.pop()
+							parent.pairs[list.pos].Value = ArrayValue{V: av.V[:itemIdx]}
+							r.Truncated = true
+							break
+						}
+						p.declare(secret.key, Meta{
+							Markers:     secret.markers,
+							Args:        secret.markerArgs,
+							TypeHint:    secret.typeHint,
+							Constraints: secret.constraints,
+							typeHintSet: secret.hasTypeHint,
+						})
+						p.pop()
+					}
 				}
 				continue
 			}
@@ -422,6 +479,28 @@ func Parse(text string) ParseResult {
 		parentIdx := len(p.stack) - 1
 		parent := p.stack[parentIdx].obj
 
+		// spec: a list holds its `- ` lines; a key line under its key goes to
+		// the object the list is in.
+		// safety: under `keys:secret:geo` / `  US abc` that printed what the
+		// marker was written over. The key goes where it always did and takes
+		// the `:secret` with it.
+		underSecret := false
+		if r.Mode == ModeActive {
+			for _, l := range lists {
+				if l.secret && l.indent < indent && l.stackIdx == parentIdx {
+					underSecret = true
+					break
+				}
+			}
+		}
+		declares := underSecret || r.Mode == ModeActive && (len(pl.markers) > 0 || pl.constraints != nil || pl.hasTypeHint)
+		// The budget is asked before the line changes anything, so a document
+		// cut here ends on a whole line.
+		if declares && !p.hasMetaRoom() {
+			r.Truncated = true
+			break
+		}
+
 		// A key that replaces an object or list replaces its declarations too.
 		if r.Mode == ModeActive && r.Metadata.Len() > 0 {
 			if old, exists := parent.Get(pl.key); exists && isContainer(old) {
@@ -439,9 +518,14 @@ func Parse(text string) ParseResult {
 			}
 		}
 
-		if r.Mode == ModeActive && (len(pl.markers) > 0 || pl.constraints != nil || pl.hasTypeHint) {
-			r.Metadata.level(p.currentPath()).Set(pl.key, Meta{
-				Markers:     pl.markers,
+		if declares {
+			markers := pl.markers
+			if underSecret && !(Meta{Markers: markers}).isSecret() {
+				// First, where no marker takes it for an argument.
+				markers = append([]string{"secret"}, markers...)
+			}
+			p.declare(pl.key, Meta{
+				Markers:     markers,
 				Args:        pl.markerArgs,
 				TypeHint:    pl.typeHint,
 				Constraints: pl.constraints,
@@ -465,11 +549,13 @@ func Parse(text string) ParseResult {
 				preserveIndent: pl.value == "|+", baseIndent: -1}
 		case isListMarker && pl.value == "":
 			parent.Set(pl.key, ArrayValue{V: []Value{}})
-			lists = append(lists, listState{indent: indent, key: pl.key, stackIdx: parentIdx, parent: parent, pos: -1})
+			lists = append(lists, listState{indent: indent, key: pl.key, stackIdx: parentIdx, parent: parent, pos: -1,
+				secret: Meta{Markers: pl.markers}.isSecret()})
 		case pl.value == "":
 			if ps, pe, ok := nextContentLine(text, pos); ok && strings.HasPrefix(trimWS(text[ps:pe]), "- ") {
 				parent.Set(pl.key, ArrayValue{V: []Value{}})
-				lists = append(lists, listState{indent: indent, key: pl.key, stackIdx: parentIdx, parent: parent, pos: -1})
+				lists = append(lists, listState{indent: indent, key: pl.key, stackIdx: parentIdx, parent: parent, pos: -1,
+					secret: Meta{Markers: pl.markers}.isSecret()})
 				continue
 			}
 			child := NewObjectMap()
@@ -769,6 +855,36 @@ func parseLine(trimmed string) (parsedLine, bool) {
 		}
 	}
 	return out, true
+}
+
+// secretItem is the declaration of a list item that is a text,
+// `- token:secret hunter2` with nothing nested in it, when it asks for the
+// text to be hidden; else nil.
+//
+// spec: such an item is a text and no key (§8.5), so its markers do nothing.
+// safety: `:secret` in it is still a request not to print what follows. It is
+// recorded, and the engine masks the item. A text in quotes is one whatever it
+// says, unless the first quote is closed where the markers begin
+// (`'token':secret 'hunter2'`); a name alone (`- admin:secret`) has nothing to
+// hide.
+func secretItem(text string) *parsedLine {
+	if !strings.Contains(text, ":secret") {
+		return nil
+	}
+	if first := text[0]; len(text) >= 2 && (first == '"' || first == '\'') && text[len(text)-1] == first {
+		end := strings.IndexByte(text[1:], first)
+		if end < 0 || end+2 >= len(text) || !strings.ContainsRune(":([", rune(text[end+2])) {
+			return nil
+		}
+	}
+	line, ok := parseLine(text)
+	if !ok || !(line.value != "" || len(line.markerArgs) > 0 || containsString(line.markers, "default")) {
+		return nil
+	}
+	if !(Meta{Markers: line.markers}).isSecret() {
+		return nil
+	}
+	return &line
 }
 
 // isWeight: `digits[.digits]` — a `:random` weight.

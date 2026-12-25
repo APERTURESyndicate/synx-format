@@ -39,7 +39,7 @@ fn is_windows_device_name(name: &str) -> bool {
     let (digit, rest) = (chars.next(), chars.next());
     (head == "COM" || head == "LPT")
         && rest.is_none()
-        && digit.map_or(false, |d| d.is_ascii_digit() || matches!(d, '\u{b9}' | '\u{b2}' | '\u{b3}'))
+        && digit.is_some_and(|d| d.is_ascii_digit() || matches!(d, '\u{b9}' | '\u{b2}' | '\u{b3}'))
 }
 
 fn is_safe_name_part(s: &str) -> bool {
@@ -64,7 +64,7 @@ pub fn validate_package_name(name: &str) -> Result<(), String> {
         Some((scope, short)) => (Some(scope), short),
         None => (None, name),
     };
-    let is_scope_safe = scope.map_or(true, |s| s.strip_prefix('@').map_or(false, is_safe_name_part));
+    let is_scope_safe = scope.is_none_or(|s| s.strip_prefix('@').is_some_and(is_safe_name_part));
     if is_scope_safe && is_safe_name_part(short) {
         return Ok(());
     }
@@ -457,7 +457,7 @@ pub fn copy_package_tree(src: &Path, dst: &Path, skip_dir: &Path, depth: usize) 
             continue;
         }
         if kind.is_dir() {
-            let is_destination = fs::canonicalize(&path).map_or(false, |real| real == skip_dir);
+            let is_destination = fs::canonicalize(&path).is_ok_and(|real| real == skip_dir);
             if is_service_dir(&name) || is_destination {
                 continue;
             }
@@ -506,7 +506,7 @@ mod tests {
                 .arg(link)
                 .arg(target)
                 .output()
-                .map_or(false, |o| o.status.success())
+                .is_ok_and(|o| o.status.success())
         }
     }
 
@@ -642,7 +642,7 @@ mod tests {
         header.set_size(MAX_UNPACKED_BYTES + 1);
         header.set_cksum();
         let mut tar_bytes = header.as_bytes().to_vec();
-        tar_bytes.extend(std::iter::repeat(0u8).take(4096));
+        tar_bytes.extend(std::iter::repeat_n(0u8, 4096));
         let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         std::io::Write::write_all(&mut enc, &tar_bytes).unwrap();
         let gz = enc.finish().unwrap();

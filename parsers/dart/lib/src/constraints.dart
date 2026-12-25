@@ -10,7 +10,9 @@ import 'value.dart';
 const int _maxPatternBytes = 256;
 
 /// The error a value earns against its constraints, or null when it passes.
-String? constraintViolation(String key, SynxValue val, SynxConstraints c) {
+///
+/// [inSecret]: the key lies in a group under `:secret`, so no error quotes it.
+String? constraintViolation(String key, SynxValue val, SynxConstraints c, {bool inSecret = false}) {
   // A key written without a value parses as an empty group; for `[required]`
   // that is the missing value, not a present object.
   if (c.required &&
@@ -64,13 +66,16 @@ String? constraintViolation(String key, SynxValue val, SynxConstraints c) {
     _ => null,
   };
   if (num != null) {
+    // safety: the number of a secret is its length, and in a `:secret` group the
+    // value itself.
+    final shown = inSecret || val is SynxSecret ? '[SECRET]' : rustDisplay(num);
     final min = c.min;
     if (min != null && num < min) {
-      return "CONSTRAINT_ERR: '$key' value ${rustDisplay(num)} is below min ${rustDisplay(min)}";
+      return "CONSTRAINT_ERR: '$key' value $shown is below min ${rustDisplay(min)}";
     }
     final max = c.max;
     if (max != null && num > max) {
-      return "CONSTRAINT_ERR: '$key' value ${rustDisplay(num)} exceeds max ${rustDisplay(max)}";
+      return "CONSTRAINT_ERR: '$key' value $shown exceeds max ${rustDisplay(max)}";
     }
   }
 

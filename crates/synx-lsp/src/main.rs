@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tower_lsp_server::jsonrpc::Result;
@@ -18,6 +19,8 @@ struct Backend {
     documents: Mutex<HashMap<Uri, Document>>,
     /// Workspace root paths (set on initialize)
     workspace_roots: Mutex<Vec<PathBuf>>,
+    /// The generation of the latest text stored, across all documents.
+    generations: AtomicU64,
 }
 
 /// Locks `mutex` even after a panic elsewhere left it poisoned: the maps
@@ -57,6 +60,9 @@ const KNOWN_CONSTRAINTS: &[&str] = &[
 const KNOWN_TYPES: &[&str] = &[
     "int", "float", "bool", "string", "random", "random:int", "random:float", "random:bool",
 ];
+
+/// Diagnostics published for one document.
+const MAX_DIAGNOSTICS: usize = 1000;
 
 const PACKAGES_DIR: &str = "synx_packages";
 const MANIFEST_NAME: &str = "synx-pkg.synx";
@@ -183,7 +189,7 @@ fn extract_use_directives(text: &str) -> Vec<(usize, String, Option<String>)> {
 const ARG_MARKERS: &[&str] = &[
     "inherit", "default", "map", "round", "clamp", "format", "version", "fallback", "watch",
     "i18n", "include", "import", "spam", "prompt", "replace", "split", "join", "sort", "once",
-    "random",
+    "random", "calc",
 ];
 
 /// The head of a key line — `key(type)[constraints]:marker:arg` — as byte
@@ -225,7 +231,7 @@ fn split_key_head(trimmed: &str) -> KeyHead<'_> {
         }
     }
     let head = &trimmed[..len];
-    let key_end = head.find(|c| c == '(' || c == '[' || c == ':').unwrap_or(head.len());
+    let key_end = head.find(['(', '[', ':']).unwrap_or(head.len());
     let mut rest = key_end;
     let mut type_hint = None;
     let mut constraints = None;
@@ -353,6 +359,11 @@ fn diagnose(text: &str, workspace_roots: &[PathBuf]) -> Vec<Diagnostic> {
     let mut block_indent: Option<usize> = None;
 
     for (i, line) in text.lines().enumerate() {
+        // why: a generated file with a mistake on every line sent megabytes to
+        // the editor on each keystroke.
+        if diags.len() >= MAX_DIAGNOSTICS {
+            break;
+        }
         let lineno = i as u32;
         let trimmed = line.trim();
         let indent_len = line.len() - line.trim_start().len();
@@ -428,7 +439,7 @@ fn diagnose(text: &str, workspace_roots: &[PathBuf]) -> Vec<Diagnostic> {
             ));
         }
 
-        if body.starts_with(|c| matches!(c, '-' | '#' | '/' | '!')) {
+        if body.starts_with(['-', '#', '/', '!']) {
             continue;
         }
 
@@ -514,6 +525,7 @@ fn diagnose(text: &str, workspace_roots: &[PathBuf]) -> Vec<Diagnostic> {
         }
     }
 
+    diags.truncate(MAX_DIAGNOSTICS);
     diags
 }
 
@@ -575,10 +587,23 @@ fn build_symbols(text: &str) -> Vec<DocumentSymbol> {
     match result.root {
         synx_core::Value::Object(map) => {
             let lines: Vec<&str> = text.lines().collect();
-            map_to_symbols(&map, &lines, 0, lines.len())
+            map_to_symbols(&map, &lines, &result.metadata, "", 0, lines.len(), false)
         }
         _ => vec![],
     }
+}
+
+/// Whether a marker is `:secret`, as synx-core's `names_secret` reads it:
+/// `key:secret[required]` is secret although the constraints are not read there.
+fn names_secret(marker: &str) -> bool {
+    marker.strip_prefix("secret").is_some_and(|rest| rest.is_empty() || rest.starts_with(['[', '(']))
+}
+
+/// The metadata path of `key` under `path`, as synx-core writes it: segments
+/// joined by dots, a dot or backslash inside a key escaped.
+fn child_path(path: &str, key: &str) -> String {
+    let segment = key.replace('\\', "\\\\").replace('.', "\\.");
+    if path.is_empty() { segment } else { format!("{path}.{segment}") }
 }
 
 /// Line, indent and block end of each direct child key in `lines[from..to]`.
@@ -592,8 +617,7 @@ fn child_key_lines<'a>(lines: &[&'a str], from: usize, to: usize) -> HashMap<&'a
     let mut out: HashMap<&'a str, (usize, usize, usize)> = HashMap::new();
     let mut level: Option<usize> = None;
     let mut open: Option<&'a str> = None;
-    for i in from..to {
-        let line = lines[i];
+    for (i, &line) in lines.iter().enumerate().take(to).skip(from) {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") || trimmed.starts_with('!') {
             continue;
@@ -635,18 +659,33 @@ fn clip(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-fn map_to_symbols(map: &synx_core::Map, lines: &[&str], from: usize, to: usize) -> Vec<DocumentSymbol> {
+/// `is_secret` is set under a `:secret` group: none of its values are shown.
+fn map_to_symbols(
+    map: &synx_core::Map,
+    lines: &[&str],
+    metadata: &synx_core::Map<synx_core::MetaMap>,
+    path: &str,
+    from: usize,
+    to: usize,
+    is_secret: bool,
+) -> Vec<DocumentSymbol> {
     let mut symbols = Vec::new();
     let children = child_key_lines(lines, from, to);
     let mut sorted_keys: Vec<&String> = map.keys().collect();
     sorted_keys.sort();
+    // why: the core hands the keys under a `- ` item to the group above, where
+    // no line at this level names them; beside a secret they are not shown.
+    let declares_secret = lines[from.min(lines.len())..to.min(lines.len())].iter().any(|line| {
+        let line = line.trim();
+        split_key_head(line.strip_prefix("- ").unwrap_or(line)).markers.iter().any(|m| names_secret(m))
+    });
 
     for key in sorted_keys {
         let val = &map[key];
         let (line_num, indent, block_end) = children.get(key.as_str()).copied().unwrap_or((from, 0, from));
         let range = Range::new(
             Position::new(line_num as u32, indent as u32),
-            Position::new(line_num as u32, (indent + key.len()) as u32),
+            Position::new(line_num as u32, indent as u32 + utf16_len(key)),
         );
 
         let kind = match val {
@@ -659,7 +698,20 @@ fn map_to_symbols(map: &synx_core::Map, lines: &[&str], from: usize, to: usize) 
             synx_core::Value::Secret(_) => SymbolKind::KEY,
         };
 
+        // why: the outline is on screen while a file is shared or recorded.
+        // The core's own record of the markers decides; the line is the only
+        // source in a static document, where the core keeps none.
+        let is_secret = is_secret
+            || (declares_secret && !children.contains_key(key.as_str()))
+            || metadata
+                .get(path)
+                .and_then(|keys| keys.get(key.as_str()))
+                .is_some_and(|meta| meta.markers.iter().any(|m| names_secret(m)))
+            || lines.get(line_num).is_some_and(|line| split_key_head(line.trim()).markers.iter().any(|m| names_secret(m)));
+
         let detail = match val {
+            synx_core::Value::String(_) | synx_core::Value::Int(_) | synx_core::Value::Float(_) | synx_core::Value::Bool(_)
+                if is_secret => "[SECRET]".into(),
             // `&s[..37]` panicked on a multi-byte character at that offset —
             // a long Cyrillic value took the language server down.
             synx_core::Value::String(s) => {
@@ -687,7 +739,9 @@ fn map_to_symbols(map: &synx_core::Map, lines: &[&str], from: usize, to: usize) 
         };
 
         if let synx_core::Value::Object(inner) = val {
-            let nested = map_to_symbols(inner, lines, line_num + 1, block_end.max(line_num + 1));
+            let inner_path = child_path(path, key);
+            let end = block_end.max(line_num + 1);
+            let nested = map_to_symbols(inner, lines, metadata, &inner_path, line_num + 1, end, is_secret);
             if !nested.is_empty() {
                 sym.children = Some(nested);
             }
@@ -854,7 +908,9 @@ impl Backend {
     fn store(&self, uri: &Uri, text: String) -> (Arc<str>, u64) {
         let text: Arc<str> = Arc::from(text);
         let mut docs = locked(&self.documents);
-        let generation = docs.get(uri).map_or(0, |doc| doc.generation) + 1;
+        // why: counted per document, a closed and reopened file started over
+        // and a scan of the old text passed for the new one.
+        let generation = self.generations.fetch_add(1, Ordering::Relaxed);
         docs.insert(uri.clone(), Document { text: text.clone(), generation });
         (text, generation)
     }
@@ -897,6 +953,7 @@ async fn main() {
         client,
         documents: Mutex::new(HashMap::new()),
         workspace_roots: Mutex::new(Vec::new()),
+        generations: AtomicU64::new(0),
     });
     Server::new(stdin, stdout, socket).serve(service).await;
 }
@@ -1086,6 +1143,67 @@ links
         std::fs::write(pkg.join("synx-pkg.synx"), "name @a/b\nmain ../../../../outside.synx\n").unwrap();
         assert_eq!(resolve_package_main(&roots, "@a/b"), Some(pkg.join("src").join("main.synx")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // `:ref:calc:*2` — what follows `calc` is its expression.
+    #[test]
+    fn the_expression_after_calc_is_not_a_marker() {
+        assert_eq!(messages("!active\nbase 2\nx:ref:calc:*2 base\n"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn symbol_ranges_are_in_utf16_units() {
+        let syms = build_symbols("ключ 1\n");
+        assert_eq!(syms[0].selection_range.end.character, 4);
+    }
+
+    /// synx-core hides each of these; the line alone does not say so.
+    #[test]
+    fn the_outline_hides_what_the_core_calls_secret() {
+        for text in [
+            "!active\ndb(:secret hunter2\n",
+            "!active\ndb.x:secret zzz\ndb.x hunter2\n",
+            "!active\nk\nk:secret x\nk hunter2\n",
+            "!active\ng\n  p:secret x\n  p hunter2\n",
+            "!active\ndb:secret[required]\ndb hunter2\n",
+            "!active\ndb:secret(int)\ndb hunter2\n",
+            "!active\n- db(object):secret\n  host\n    deep hunter2\n",
+            "!active\nl\n  - db(object):secret\n    host\n      deep hunter2\n",
+        ] {
+            let outline = format!("{:?}", build_symbols(text));
+            assert!(!outline.contains("hunter2"), "{text:?} → {outline}");
+        }
+    }
+
+    #[test]
+    fn the_outline_does_not_quote_secret_values() {
+        let text = "token:secret hunter2\ndb:secret\n  password hunter2\n  deep\n    pin 4242\nopen 1\n";
+        let shown = format!("{:?}", build_symbols(text));
+        assert!(!shown.contains("hunter2") && !shown.contains("4242"), "{}", shown);
+        assert!(shown.contains(r#"Some("1")"#), "{}", shown);
+    }
+
+    #[test]
+    fn diagnostics_are_capped() {
+        let text = "a:nope 1\n".repeat(5000);
+        assert_eq!(diagnose(&text, &[]).len(), MAX_DIAGNOSTICS);
+    }
+
+    #[test]
+    fn a_scan_of_a_closed_document_is_stale_after_it_is_reopened() {
+        let (service, _socket) = LspService::new(|client| Backend {
+            client,
+            documents: Mutex::new(HashMap::new()),
+            workspace_roots: Mutex::new(Vec::new()),
+            generations: AtomicU64::new(0),
+        });
+        let backend = service.inner();
+        let uri: Uri = "file:///a.synx".parse().unwrap();
+        let (_, old) = backend.store(&uri, "a 1\n".into());
+        locked(&backend.documents).remove(&uri);
+        let (_, new) = backend.store(&uri, "a 2\n".into());
+        assert!(!backend.is_current(&uri, old));
+        assert!(backend.is_current(&uri, new));
     }
 
     #[test]

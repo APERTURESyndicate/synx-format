@@ -17,6 +17,8 @@ npx tree-sitter generate
 npx tree-sitter test
 ```
 
+`src/scanner.c` is written by hand and is the only tracked file in `src/`; `tree-sitter generate` writes the rest. It tracks line indentation, which decides where a `|` / `|+` block ends, and reads `###` block comments.
+
 ## Highlight queries
 
 See `queries/highlights.scm`. The grammar tags:
@@ -24,12 +26,13 @@ See `queries/highlights.scm`. The grammar tags:
 | Node | Highlight group |
 |------|----------------|
 | `directive` | `@keyword` |
-| `comment` | `@comment` |
+| `comment`, `block_comment` | `@comment` |
 | `key_name` | `@variable` |
 | `type_cast` | `@type` |
 | `constraints` | `@attribute` |
 | `marker` | `@function` |
-| `value` | `@string` |
+| `value`, `block_content` | `@string` |
+| `block_indicator` | `@punctuation.special` |
 
 ## Neovim
 

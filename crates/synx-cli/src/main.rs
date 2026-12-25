@@ -17,7 +17,8 @@ mod synxl;
     name = "synx",
     version,
     about = "SYNX CLI — The Active Data Format",
-    long_about = "Parse, validate, convert, diff, query, and compile .synx files.\nSYNXL datasets (.synxl) are handled by the `synx synxl` subcommands.\nhttps://github.com/APERTURESyndicate/synx-format"
+    long_about = "Parse, validate, convert, diff, query, and compile .synx files.\nSYNXL datasets (.synxl) are handled by the `synx synxl` subcommands.\nhttps://github.com/APERTURESyndicate/synx-format",
+    after_help = "Exit codes: 0 = ok, 1 = the command failed, 2 = bad arguments\n(`synx synxl`: 2 = I/O failure as well)."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -29,7 +30,7 @@ enum Commands {
     /// Parse a .synx file and output JSON
     Parse {
         file: PathBuf,
-        /// Resolve !active markers
+        /// Kept for compatibility: an `!active` document is always resolved
         #[arg(long)]
         active: bool,
     },
@@ -37,7 +38,7 @@ enum Commands {
     /// Validate a .synx file (exit 0 = ok, exit 1 = error)
     Validate {
         file: PathBuf,
-        /// Treat warnings as errors
+        /// Also fail on marker errors in the resolved values (INCLUDE_ERR:, CALC_ERR:, …)
         #[arg(long)]
         strict: bool,
         /// After parsing, validate the data tree against this JSON Schema file
@@ -97,7 +98,7 @@ enum Commands {
         output: Option<PathBuf>,
     },
 
-    /// Structural diff between two .synx files
+    /// Structural diff between two .synx files (`!active` documents are resolved)
     Diff {
         file_a: PathBuf,
         file_b: PathBuf,
@@ -129,6 +130,9 @@ Exit codes: 0 = ok, 1 = the document violates the SYNXL specification, 2 = I/O f
         /// Write result back to the file (in-place)
         #[arg(short, long)]
         write: bool,
+        /// Change nothing; exit 1 if the file is not in canonical form
+        #[arg(long, conflicts_with = "write")]
+        check: bool,
     },
 
     // ─── Package management ───────────────────────────────
@@ -237,9 +241,22 @@ Exit codes: 0 = ok, 1 = the document violates the SYNXL specification, 2 = I/O f
 }
 
 fn read_file(path: &PathBuf) -> String {
-    fs::read_to_string(path).unwrap_or_else(|e| {
-        eprintln!("error: cannot read {}: {}", path.display(), e);
+    let fail = |why: String| -> ! {
+        eprintln!("error: cannot read {}: {}", path.display(), why);
         process::exit(1);
+    };
+    // Windows reports a directory as "access denied".
+    if path.is_dir() {
+        fail("it is a directory".into());
+    }
+    let bytes = fs::read(path).unwrap_or_else(|e| fail(e.to_string()));
+    String::from_utf8(bytes).unwrap_or_else(|e| {
+        let valid = &e.as_bytes()[..e.utf8_error().valid_up_to()];
+        let line = valid.iter().filter(|&&b| b == b'\n').count() + 1;
+        let start = valid.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
+        // Characters, not bytes: a continuation byte adds none.
+        let column = valid[start..].iter().filter(|&&b| b & 0xC0 != 0x80).count() + 1;
+        fail(format!("not UTF-8 at line {line}, column {column}"))
     })
 }
 
@@ -257,10 +274,13 @@ fn base_dir(file: &Path) -> Option<String> {
     Some(dir.to_string_lossy().into_owned())
 }
 
-fn parse_file(text: &str, active: bool, base_path: Option<String>) -> Value {
+fn parse_file(file: &Path, text: &str, active: bool, base_path: Option<String>) -> Value {
     let mut result = synx_core::parse(text);
     if result.truncated {
-        eprintln!("warning: the document exceeds the parser limits; input past them was dropped");
+        eprintln!(
+            "warning: {}: the document exceeds the parser limits; input past them was dropped",
+            file.display()
+        );
     }
     if active && result.mode == Mode::Active {
         let opts = Options {
@@ -353,8 +373,8 @@ fn write_replacing(target: &Path, text: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn parse_to_map(text: &str, active: bool, base_path: Option<String>) -> synx_core::Map {
-    match parse_file(text, active, base_path) {
+fn parse_to_map(file: &Path, text: &str, active: bool, base_path: Option<String>) -> synx_core::Map {
+    match parse_file(file, text, active, base_path) {
         Value::Object(map) => map,
         _ => synx_core::Map::default(),
     }
@@ -393,7 +413,26 @@ fn query_value<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     Some(current)
 }
 
+/// Ends quietly when the reader of stdout has gone (`synx parse x | head`):
+/// `print!` panics there.
+fn exit_on_closed_stdout() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // EPIPE, and ERROR_BROKEN_PIPE / ERROR_NO_DATA on Windows. The words
+        // around the number are localized.
+        let is_closed_pipe = info.payload().downcast_ref::<String>().is_some_and(|message| {
+            let codes: &[&str] = if cfg!(windows) { &["(os error 109)", "(os error 232)"] } else { &["(os error 32)"] };
+            message.starts_with("failed printing to stdout") && codes.iter().any(|c| message.ends_with(c))
+        });
+        if is_closed_pipe {
+            process::exit(0);
+        }
+        report(info);
+    }));
+}
+
 fn main() {
+    exit_on_closed_stdout();
     let cli = Cli::parse();
 
     match cli.command {
@@ -405,7 +444,7 @@ fn main() {
             // line scan here missed `!active` behind a BOM (`str::trim` keeps
             // U+FEFF) and printed the document unresolved.
             let _ = active;
-            let root = parse_file(&text, true, base);
+            let root = parse_file(&file, &text, true, base);
             println!("{}", value_to_json(&root));
         }
 
@@ -431,7 +470,8 @@ fn main() {
             for (i, line) in text.lines().enumerate() {
                 let indent = &line[..line.len() - line.trim_start().len()];
                 if indent.contains('\t') {
-                    errors.push(format!("line {}: tab in indentation (SYNX uses spaces)", i + 1));
+                    let column = indent.chars().take_while(|&c| c != '\t').count() + 1;
+                    errors.push(format!("line {}, column {column}: tab in indentation (SYNX uses spaces)", i + 1));
                 }
             }
 
@@ -473,7 +513,7 @@ fn main() {
                 println!("ok: {}", file.display());
             } else {
                 for e in &errors {
-                    eprintln!("error: {}", e);
+                    eprintln!("error: {}: {}", file.display(), e);
                 }
                 process::exit(1);
             }
@@ -523,7 +563,7 @@ fn main() {
 
             match format.as_str() {
                 "json" => {
-                    let root = parse_file(&text, active, base);
+                    let root = parse_file(&file, &text, active, base);
                     let json = value_to_json(&root);
                     write_output(&json, &output);
                 }
@@ -531,7 +571,7 @@ fn main() {
                     let val: Value = match serde_json::from_str(&text) {
                         Ok(v) => v,
                         Err(e) => {
-                            eprintln!("error: invalid JSON: {}", e);
+                            eprintln!("error: {}: invalid JSON: {}", file.display(), e);
                             process::exit(1);
                         }
                     };
@@ -556,6 +596,10 @@ fn main() {
 
         Commands::Compile { file, output, resolved } => {
             let text = read_file(&file);
+            if synx_core::parse(&text).truncated {
+                eprintln!("error: {}: the document exceeds the parser limits; nothing was written", file.display());
+                process::exit(1);
+            }
             let data = Synx::compile(&text, resolved);
             let out_path = output.unwrap_or_else(|| file.with_extension("synxb"));
             fs::write(&out_path, &data).unwrap_or_else(|e| {
@@ -582,8 +626,8 @@ fn main() {
         Commands::Diff { file_a, file_b } => {
             let text_a = read_file(&file_a);
             let text_b = read_file(&file_b);
-            let map_a = parse_to_map(&text_a, true, base_dir(&file_a));
-            let map_b = parse_to_map(&text_b, true, base_dir(&file_b));
+            let map_a = parse_to_map(&file_a, &text_a, true, base_dir(&file_a));
+            let map_b = parse_to_map(&file_b, &text_b, true, base_dir(&file_b));
             let result = Synx::diff(&map_a, &map_b);
             let val = synx_core::diff_to_value(&result);
             println!("{}", value_to_json(&val));
@@ -592,7 +636,7 @@ fn main() {
         Commands::Query { path, file, active } => {
             let text = read_file(&file);
             let base = base_dir(&file);
-            let root = parse_file(&text, active, base);
+            let root = parse_file(&file, &text, active, base);
             match query_value(&root, &path) {
                 Some(val) => println!("{}", value_to_json(val)),
                 None => {
@@ -606,14 +650,20 @@ fn main() {
             synxl::run(command);
         }
 
-        Commands::Format { file, write } => {
+        Commands::Format { file, write, check } => {
             let text = read_file(&file);
             let formatted = Synx::format(&text);
             if let Some(why) = format_loss(&text, &formatted) {
                 eprintln!("error: {}: {}; nothing was written", file.display(), why);
                 process::exit(1);
             }
-            if write {
+            if check {
+                // A checkout may turn the line ends into CRLF; that is not a format change.
+                if formatted != text.replace("\r\n", "\n") {
+                    eprintln!("error: {}: not formatted (synx format --write)", file.display());
+                    process::exit(1);
+                }
+            } else if write {
                 write_replacing(&file, &formatted).unwrap_or_else(|e| {
                     eprintln!("error: cannot write {}: {}", file.display(), e);
                     process::exit(1);

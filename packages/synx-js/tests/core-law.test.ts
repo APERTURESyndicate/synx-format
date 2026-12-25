@@ -149,6 +149,64 @@ describe('a float with a whole value is a float (B-050, B-071.3)', () => {
   });
 });
 
+// spec: the result must not depend on the runtime. Node 20 and older hand a
+// `JSON.parse` reviver no source text, and CI failed there alone.
+describe('a JSON file read by :watch is the same without `context.source`', () => {
+  const INT_ERR = (key: string): string => `CONSTRAINT_ERR: '${key}' expected type 'int'`;
+  const native = JSON.parse;
+  afterEach(() => { JSON.parse = native; });
+  const withoutSource = (): void => {
+    JSON.parse = ((text: string, reviver?: (this: unknown, key: string, value: unknown) => unknown) =>
+      native(text, reviver && function (this: unknown, key: string, value: unknown) {
+        return reviver.call(this, key, value);
+      })) as typeof JSON.parse;
+  };
+
+  test('whole floats, ids past 2^53, repeated and odd keys, escapes', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'synx-source-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'd.json'), '{"v":{"f":8080.0,"e":8e3,"id":-9007199254740993,'
+        + '"dup":1.0,"dup":2,"dup2":2,"dup2":1.0,"__proto__":9007199254740993,'
+        + '"s":"a\\"b\\\\\\u0041 1.5","list":[1.0,18446744073709551615,[true,false,null],{}]}}');
+      withoutSource();
+      const r = Synx.parse('!active\nv:watch:v d.json\n', { env: {}, basePath: dir }) as Any;
+      expect(Object.keys(r.v)).toEqual(['f', 'e', 'id', 'dup', 'dup2', '__proto__', 's', 'list']);
+      expect(r.v.id).toBe(BigInt('-9007199254740993'));
+      expect(Object.getOwnPropertyDescriptor(r.v, '__proto__')?.value).toBe(BigInt('9007199254740993'));
+      expect(Object.getPrototypeOf(r.v)).toBe(Object.prototype);
+      expect(r.v.s).toBe('a"b\\A 1.5');
+      expect(r.v.list).toEqual([1, 18446744073709551615, [true, false, null], {}]);
+      const typed = (key: string): unknown =>
+        (Synx.parse(`!active\n${key}[type:int]:watch:v.${key} d.json\n`, { env: {}, basePath: dir }) as Any)[key];
+      expect([typed('f'), typed('e'), typed('dup2')]).toEqual([INT_ERR('f'), INT_ERR('e'), INT_ERR('dup2')]);
+      expect(typed('dup')).toBe(2);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe(':once without a global crypto (Node below 19)', () => {
+  test('the UUID does not come from Math.random', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'synx-uuid-'));
+    const own = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+    const random = jest.spyOn(Math, 'random').mockReturnValue(0);
+    try {
+      Object.defineProperty(globalThis, 'crypto', { value: undefined, configurable: true });
+      const r = Synx.parse('!active\na:once\nb:once uuid\n', { env: {}, basePath: dir }) as Any;
+      const v4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+      expect(r.a).toMatch(v4);
+      expect(r.b).toMatch(v4);
+      expect(r.a).not.toBe(r.b);
+    } finally {
+      random.mockRestore();
+      if (own) Object.defineProperty(globalThis, 'crypto', own);
+      else delete (globalThis as Any).crypto;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('a secret stays one through :inherit and :include (B-017.6…B-017.8)', () => {
   const act = (text: string, env: Record<string, string> = {}): Any => Synx.parse(`!active\n${text}`, { env }) as Any;
   const shown = (text: string, env: Record<string, string> = {}): string => Synx.toJSON(act(text, env), false);
@@ -425,7 +483,7 @@ describe(':once shares .synx.lock with other processes (B-065)', () => {
     }
   });
 
-  test('a .synx.lock that is a link or a directory is neither read nor written (B-089)', () => {
+  test('a .synx.lock that is a link, a hard link or a directory is neither read nor written (B-089)', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'synx-lock-link-'));
     try {
       const base = path.join(dir, 'base');
@@ -444,6 +502,16 @@ describe(':once shares .synx.lock with other processes (B-065)', () => {
         expect(typeof r.other).toBe('string');
         expect(fs.readFileSync(outside, 'utf-8')).toBe('id stolen-from-outside\n');
       }
+      // A second hard link is another name for a file that may be outside.
+      const hard = path.join(dir, 'hard');
+      const shared = path.join(dir, 'shared.txt');
+      fs.mkdirSync(hard);
+      fs.writeFileSync(shared, 'id stolen-from-outside\n');
+      fs.linkSync(shared, path.join(hard, '.synx.lock'));
+      const r1 = Synx.parse('!active\nid:once\nother:once\n', { env: {}, basePath: hard }) as Any;
+      expect(r1.id).not.toBe('stolen-from-outside');
+      expect(typeof r1.other).toBe('string');
+      expect(fs.readFileSync(shared, 'utf-8')).toBe('id stolen-from-outside\n');
       const second = path.join(dir, 'second');
       fs.mkdirSync(path.join(second, '.synx.lock'), { recursive: true });
       const r2 = Synx.parse('!active\nid:once\n', { env: {}, basePath: second }) as Any;
@@ -470,4 +538,89 @@ describe(':once shares .synx.lock with other processes (B-065)', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+describe('a literal -0 in a JSON file read by :watch is a float, as in synx-core', () => {
+  test.each([
+    '{"r":-0}',
+    '{"r":-0,"x":8080.0}',
+    '{"r":-0,"s":"2026-01-05"}',
+  ])('%s', (json) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'synx-negzero-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'd.json'), json);
+      const read = (key: string): unknown =>
+        (Synx.parse(`!active\n${key}:watch:r d.json\n`, { env: {}, basePath: dir }) as Record<string, unknown>).r;
+      expect(Object.is(read('r'), -0)).toBe(true);
+      expect(read('r[type:int]')).toBe("CONSTRAINT_ERR: 'r' expected type 'int'");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// B-093.1: without a marker on any key a document still has `!include` lines to
+// lose and an order its `{references}` are read in.
+describe('compile of an active document without markers', () => {
+  test('keeps its !include lines and the order of its keys', () => {
+    const text = Synx.decompile(Synx.compile('!active\n!include ./base.synx b\nz {y}\ny {x}\nx {name:b}\n'));
+    expect(text).toContain('!include ./base.synx b');
+    expect(text.indexOf('\nz ')).toBeLessThan(text.indexOf('\ny '));
+    expect(text.indexOf('\ny ')).toBeLessThan(text.indexOf('\nx '));
+  });
+
+  test('resolves to what the source resolves to', () => {
+    const chain = '!active\nz 1\nm {z}\na {m}\n';
+    expect(Synx.parse(Synx.decompile(Synx.compile(chain)))).toEqual(Synx.parse(chain));
+  });
+});
+
+// Each byte of a copied text becomes a value of its own in `:split`, and a
+// short document repeats a variable as often as it likes.
+describe('copies of a variable stop at the expansion budget', () => {
+  const big = 'x,'.repeat(4096);
+  const doc = (chain: string, of: string): string =>
+    `!active\nbig ${big}\n${Array.from({ length: 10000 }, (_, i) => `k${i}${chain} ${of}\n`).join('')}`;
+  const LIMIT = 'LIMIT_ERR: resolution budget exceeded';
+
+  // The counts are synx-core's (f406b9c) for the same documents.
+  test.each([
+    [':env', 'V', 8192], [':env:split', 'V', 126], [':ref:split', 'big', 126], [':alias:split', 'big', 126],
+  ])('%s', (chain, of, resolved) => {
+    const out = Synx.parse<any>(doc(chain, of), { env: { V: big } });
+    expect(out.k0).not.toBe(LIMIT);
+    expect(Object.keys(out).filter(k => k !== 'big' && out[k] !== LIMIT)).toHaveLength(resolved as number);
+  });
+
+  // One text of several is picked before it is split; the copies are charged
+  // for it when they are made.
+  test.each([
+    ['  v:split '], ['  v:random:split\n    - '], ['  v:geo:split\n    - US '], ['  v:i18n:split\n    en '],
+    ['  in\n    v:random:split\n      - '],
+  ])('inherited: %j', base => {
+    const children = Array.from({ length: 1500 }, (_, i) => `c${i}:inherit base\n  n 1\n`).join('');
+    const out = Synx.parse<any>(`!active\nbase\n${base}${big}\n${children}`);
+    expect(out.c0).not.toBe(LIMIT);
+    expect(out.c1499).toBe(LIMIT);
+    expect(Object.values(out).filter(v => v !== LIMIT).length).toBeLessThan(200);
+  });
+
+  test('a text of the document itself is split whatever its size, and ordinary variables are not limited', () => {
+    expect(Synx.parse<any>(`!active\nk:split ${'x,'.repeat(700000)}\n`).k).toHaveLength(700000);
+    expect(Synx.parse<any>(doc(':env', 'V'), { env: { V: '8080' } }).k9999).toBe(8080);
+  });
+});
+
+test('decompile keeps an empty list below the root', () => {
+  for (const doc of ['!active\nd\n  b\n- _\n  c 1\nz 2\n', '!active\nl\n e\n- o\n']) {
+    const was = parseData(doc).root;
+    expect(parseData(Synx.decompile(Synx.compile(doc))).root).toEqual(was);
+  }
+});
+
+// Readers up to 3.8.0 drop the items after a `- _` line inside a list item.
+test('decompile adds no `- _` inside a list item', () => {
+  const text = Synx.decompile(Synx.compile('!active\nl\n  - a 1\n    b\n- _\n    c 2\n  - 5\n'));
+  expect(text).not.toContain('- _');
+  expect((parseData(text).root.l as unknown[]).length).toBe(2);
 });

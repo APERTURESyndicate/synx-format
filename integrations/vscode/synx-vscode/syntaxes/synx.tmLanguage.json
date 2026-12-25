@@ -9,7 +9,8 @@
     { "include": "#llm-declaration" },
     { "include": "#lock-declaration" },
     { "include": "#include-declaration" },
-    { "include": "#static-declaration" },
+    { "include": "#use-declaration" },
+    { "include": "#mode-pragma" },
     { "include": "#comment-block" },
     { "include": "#comment-hash" },
     { "include": "#comment-slash" },
@@ -23,46 +24,56 @@
   ],
   "repository": {
     "mode-declaration": {
-      "match": "^(!active)\\s*$",
+      "match": "^\\s*(!active)\\s*$",
       "captures": {
         "1": { "name": "keyword.control.mode.synx" }
       }
     },
     "tool-declaration": {
-      "match": "^(!tool)\\s*$",
+      "match": "^\\s*(!tool)\\s*$",
       "captures": {
         "1": { "name": "keyword.control.mode.synx" }
       }
     },
     "schema-declaration": {
-      "match": "^(!schema)\\s*$",
+      "match": "^\\s*(!schema)\\s*$",
       "captures": {
         "1": { "name": "keyword.control.mode.synx" }
       }
     },
     "llm-declaration": {
-      "match": "^(!llm)\\s*$",
+      "match": "^\\s*(!llm)\\s*$",
       "captures": {
         "1": { "name": "keyword.control.mode.synx" }
       }
     },
     "lock-declaration": {
-      "match": "^(!lock)\\s*$",
+      "match": "^\\s*(!lock)\\s*$",
       "captures": {
         "1": { "name": "keyword.control.mode.synx" }
       }
     },
     "include-declaration": {
-      "match": "^(!include)\\s+(.+)$",
+      "match": "^\\s*(!include)\\s+(.+)$",
       "captures": {
         "1": { "name": "keyword.control.mode.synx" },
         "2": { "name": "string.unquoted.path.synx" }
       }
     },
-    "static-declaration": {
-      "match": "^(!static)\\s*$",
+    "use-declaration": {
+      "match": "^\\s*(!use)\\s+(@\\S+)(?:\\s+(as)\\s+(\\S+))?.*$",
       "captures": {
-        "1": { "name": "keyword.control.mode.synx" }
+        "1": { "name": "keyword.control.mode.synx" },
+        "2": { "name": "string.unquoted.path.synx" },
+        "3": { "name": "keyword.control.mode.synx" },
+        "4": { "name": "variable.other.alias.synx" }
+      }
+    },
+    "mode-pragma": {
+      "match": "^\\s*(#!mode:)(.*)$",
+      "captures": {
+        "1": { "name": "keyword.control.mode.synx" },
+        "2": { "name": "constant.language.mode.synx" }
       }
     },
     "comment-block": {
@@ -155,7 +166,7 @@
     "level0-keys": {
       "patterns": [
         {
-          "match": "^([^\\s\\[:#/!\\-(][^\\s\\[:(]*)(\\(\\w+\\))?(\\[[^\\]]*\\])?((?::[a-zA-Z_]\\w*)+)\\s+((?:\\S|\\s+(?=\\S))*)\\s*$",
+          "match": "^([^\\s\\[:#/!\\-(][^\\s\\[:(]*)(\\([\\w:]+\\))?(\\[(?:[^\\[\\]]|\\[[^\\]]*\\])*\\])?((?::[^\\s:]*)+)(?:\\s+((?:\\S|\\s+(?=\\S))*))?\\s*$",
           "captures": {
             "1": { "name": "keyword.control.property.level0.synx" },
             "2": { "name": "storage.type.cast.synx" },
@@ -165,7 +176,7 @@
           }
         },
         {
-          "match": "^([^\\s\\[:#/!\\-(][^\\s\\[:(]*)(\\(\\w+\\))(\\[[^\\]]*\\])?\\s+((?:\\S|\\s+(?=\\S))*)\\s*$",
+          "match": "^([^\\s\\[:#/!\\-(][^\\s\\[:(]*)(?=[(\\[])(\\([\\w:]+\\))?(\\[(?:[^\\[\\]]|\\[[^\\]]*\\])*\\])?(?:\\s+((?:\\S|\\s+(?=\\S))*))?\\s*$",
           "captures": {
             "1": { "name": "keyword.control.property.level0.synx" },
             "2": { "name": "storage.type.cast.synx" },
@@ -189,7 +200,7 @@
     "level1-keys": {
       "patterns": [
         {
-          "match": "^( {2})([^\\s\\[:#/!\\-(][^\\s\\[:(]*)(\\(\\w+\\))?(\\[[^\\]]*\\])?((?::[a-zA-Z_]\\w*)+)\\s+((?:\\S|\\s+(?=\\S))*)\\s*$",
+          "match": "^( {2})([^\\s\\[:#/!\\-(][^\\s\\[:(]*)(\\([\\w:]+\\))?(\\[(?:[^\\[\\]]|\\[[^\\]]*\\])*\\])?((?::[^\\s:]*)+)(?:\\s+((?:\\S|\\s+(?=\\S))*))?\\s*$",
           "captures": {
             "2": { "name": "entity.name.tag.level1.synx" },
             "3": { "name": "storage.type.cast.synx" },
@@ -199,7 +210,7 @@
           }
         },
         {
-          "match": "^( {2})([^\\s\\[:#/!\\-(][^\\s\\[:(]*)(\\(\\w+\\))(\\[[^\\]]*\\])?\\s+((?:\\S|\\s+(?=\\S))*)\\s*$",
+          "match": "^( {2})([^\\s\\[:#/!\\-(][^\\s\\[:(]*)(?=[(\\[])(\\([\\w:]+\\))?(\\[(?:[^\\[\\]]|\\[[^\\]]*\\])*\\])?(?:\\s+((?:\\S|\\s+(?=\\S))*))?\\s*$",
           "captures": {
             "2": { "name": "entity.name.tag.level1.synx" },
             "3": { "name": "storage.type.cast.synx" },
@@ -223,7 +234,7 @@
     "level2-keys": {
       "patterns": [
         {
-          "match": "^( {4})([^\\s\\[:#/!\\-(][^\\s\\[:(]*)(\\(\\w+\\))?(\\[[^\\]]*\\])?((?::[a-zA-Z_]\\w*)+)\\s+((?:\\S|\\s+(?=\\S))*)\\s*$",
+          "match": "^( {4})([^\\s\\[:#/!\\-(][^\\s\\[:(]*)(\\([\\w:]+\\))?(\\[(?:[^\\[\\]]|\\[[^\\]]*\\])*\\])?((?::[^\\s:]*)+)(?:\\s+((?:\\S|\\s+(?=\\S))*))?\\s*$",
           "captures": {
             "2": { "name": "entity.name.function.level2.synx" },
             "3": { "name": "storage.type.cast.synx" },
@@ -233,7 +244,7 @@
           }
         },
         {
-          "match": "^( {4})([^\\s\\[:#/!\\-(][^\\s\\[:(]*)(\\(\\w+\\))(\\[[^\\]]*\\])?\\s+((?:\\S|\\s+(?=\\S))*)\\s*$",
+          "match": "^( {4})([^\\s\\[:#/!\\-(][^\\s\\[:(]*)(?=[(\\[])(\\([\\w:]+\\))?(\\[(?:[^\\[\\]]|\\[[^\\]]*\\])*\\])?(?:\\s+((?:\\S|\\s+(?=\\S))*))?\\s*$",
           "captures": {
             "2": { "name": "entity.name.function.level2.synx" },
             "3": { "name": "storage.type.cast.synx" },
@@ -257,7 +268,7 @@
     "level3plus-keys": {
       "patterns": [
         {
-          "match": "^( {6,})([^\\s\\[:#/!\\-(][^\\s\\[:(]*)(\\(\\w+\\))?(\\[[^\\]]*\\])?((?::[a-zA-Z_]\\w*)+)\\s+((?:\\S|\\s+(?=\\S))*)\\s*$",
+          "match": "^( {6,})([^\\s\\[:#/!\\-(][^\\s\\[:(]*)(\\([\\w:]+\\))?(\\[(?:[^\\[\\]]|\\[[^\\]]*\\])*\\])?((?::[^\\s:]*)+)(?:\\s+((?:\\S|\\s+(?=\\S))*))?\\s*$",
           "captures": {
             "2": { "name": "variable.parameter.level3.synx" },
             "3": { "name": "storage.type.cast.synx" },
@@ -267,7 +278,7 @@
           }
         },
         {
-          "match": "^( {6,})([^\\s\\[:#/!\\-(][^\\s\\[:(]*)(\\(\\w+\\))(\\[[^\\]]*\\])?\\s+((?:\\S|\\s+(?=\\S))*)\\s*$",
+          "match": "^( {6,})([^\\s\\[:#/!\\-(][^\\s\\[:(]*)(?=[(\\[])(\\([\\w:]+\\))?(\\[(?:[^\\[\\]]|\\[[^\\]]*\\])*\\])?(?:\\s+((?:\\S|\\s+(?=\\S))*))?\\s*$",
           "captures": {
             "2": { "name": "variable.parameter.level3.synx" },
             "3": { "name": "storage.type.cast.synx" },
@@ -289,12 +300,12 @@
       ]
     },
     "block-pipe": {
-      "match": "\\|\\s*$",
+      "match": "\\|\\+?\\s*$",
       "name": "keyword.operator.pipe.synx"
     },
     "multiline-block": {
       "comment": "Captures `key |` (with optional (type), [constraints] and :markers) and treats every line indented deeper than the key line as block text — matches the Rust parser's `key |` multiline-string semantics.",
-      "begin": "^(\\s*)([^\\s\\[:#/!\\-(][^\\s\\[:(]*)(\\(\\w+\\))?(\\[[^\\]]*\\])?((?::[a-zA-Z_]\\w*)*)\\s+(\\|)\\s*$",
+      "begin": "^(\\s*)([^\\s\\[:#/!\\-(][^\\s\\[:(]*)(\\([\\w:]+\\))?(\\[(?:[^\\[\\]]|\\[[^\\]]*\\])*\\])?((?::[^\\s:]*)*)\\s+(\\|\\+?)\\s*$",
       "beginCaptures": {
         "2": { "name": "keyword.control.property.block.synx" },
         "3": { "name": "storage.type.cast.synx" },

@@ -1,0 +1,84 @@
+==================
+Multiline block
+==================
+text |
+  # not a comment
+  ###
+  !active
+
+  last
+next 1
+
+---
+
+(document
+  (pair (key (key_name)) (block_indicator) (block_content))
+  (pair (key (key_name)) (value)))
+
+==================
+Indented |+ block in an object, with an inline comment
+==================
+a
+  code |+ # note
+    if x
+      y
+  b 2
+
+---
+
+(document
+  (pair (key (key_name)))
+  (pair (key (key_name)) (block_indicator) (comment) (block_content))
+  (pair (key (key_name)) (value)))
+
+==================
+Block with no body, and pipes that are values
+==================
+a |
+b |x
+c | d
+- k |
+  e 1
+
+---
+
+(document
+  (pair (key (key_name)) (block_indicator))
+  (pair (key (key_name)) (value))
+  (pair (key (key_name)) (value))
+  (list_item (value))
+  (pair (key (key_name)) (value)))
+
+==================
+Block comment
+==================
+a 1
+###
+b 2
+  ##
+  ###
+c 3
+####
+d 4
+
+---
+
+(document
+  (pair (key (key_name)) (value))
+  (block_comment (block_comment_body))
+  (pair (key (key_name)) (value))
+  (comment)
+  (pair (key (key_name)) (value)))
+
+==================
+Unterminated block comment
+==================
+a 1
+  ###
+b 2
+
+---
+
+(document
+  (pair (key (key_name)) (value))
+  (block_comment (block_comment_body)))

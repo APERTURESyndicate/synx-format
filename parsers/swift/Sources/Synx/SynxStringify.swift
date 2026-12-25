@@ -7,11 +7,15 @@ public enum SynxStringify {
 
     public static let maxDepth = 128
 
-    public static func stringify(_ value: SynxValue) -> String {
+    public static func stringify(_ value: SynxValue) -> String { stringify(value, inOrder: false) }
+
+    /// `inOrder`: the keys as they stand, for a document still to be resolved.
+    static func stringify(_ value: SynxValue, inOrder: Bool) -> String {
         guard case .object(let map) = value else { return formatPrimitive(value) }
         var w = Writer()
+        w.inOrder = inOrder
         let names = KeyNames(map)
-        for e in sortedEntries(map) { w.entry(names.name(e.key), e.value, 0, 0) }
+        for e in w.entries(map) { w.entry(names.name(e.key), e.value, 0, 0) }
         return String(decoding: w.out, as: UTF8.self)
     }
 
@@ -108,6 +112,12 @@ private struct Writer {
 
     init() { out.reserveCapacity(1024) }
 
+    var inOrder = false
+
+    func entries(_ map: SynxObject) -> [(key: String, value: SynxValue)] {
+        inOrder ? map.entries : SynxStringify.sortedEntries(map)
+    }
+
     mutating func indent(_ n: Int) { for _ in 0..<n { out.append(0x20) } }
     mutating func put(_ s: String) { out.append(contentsOf: s.utf8) }
 
@@ -119,7 +129,7 @@ private struct Writer {
             put(key)
             out.append(0x0A)
             let names = KeyNames(map)
-            for e in SynxStringify.sortedEntries(map) { entry(names.name(e.key), e.value, ind + 2, depth + 1) }
+            for e in entries(map) { entry(names.name(e.key), e.value, ind + 2, depth + 1) }
         case .array(let items):
             indent(ind)
             put(key)
@@ -155,7 +165,7 @@ private struct Writer {
             out.append(0x0A)
             return
         }
-        let keys = SynxStringify.sortedEntries(map)
+        let keys = entries(map)
         // An empty object in a list has no key for the `- ` line: a bare dash.
         if keys.isEmpty {
             indent(ind)
@@ -208,7 +218,10 @@ private struct Writer {
         switch v {
         case .object(let o): return o.isEmpty
         case .array: return false
-        case .string(let s): return !s.utf8.contains(0x0A) && scalar(v) != nil && !s.isEmpty
+        case .string(let s):
+            // A `- ` line whose value opens a comment loses it (`- k #x`).
+            if s.utf8.first == 0x23 || s.utf8.starts(with: [0x2F, 0x2F]) { return false }
+            return !s.utf8.contains(0x0A) && scalar(v) != nil && !s.isEmpty
         default: return true
         }
     }

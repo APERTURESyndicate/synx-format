@@ -3,6 +3,8 @@
  */
 
 import * as vscode from 'vscode';
+import * as path from 'path';
+import { escapeRegExp, resolveIncludePath } from './safety';
 import { parseSynx, ParsedDoc, SynxNode } from './parser';
 
 // ─── Document Symbol Provider (Outline + Breadcrumbs) ────────────────────────
@@ -37,7 +39,9 @@ function buildSymbols(nodes: SynxNode[], doc: vscode.TextDocument): vscode.Docum
         if (child.isListItem) {
           const itemRange = new vscode.Range(child.line, child.column, child.line, doc.lineAt(child.line).text.length);
           const itemSel = new vscode.Range(child.line, child.column, child.line, child.column + String(child.rawValue).length);
-          const label = child.key.startsWith('[') ? String(child.rawValue || child.value) : child.key;
+          // an item with keys under it is labelled by its first line, a key of its own
+          const hidden = child.secret || child.children[0]?.secret;
+          const label = hidden ? '[SECRET]' : String(child.rawValue || child.key);
           childSymbols.push(new vscode.DocumentSymbol(
             label, '', vscode.SymbolKind.EnumMember, itemRange, itemSel
           ));
@@ -64,6 +68,8 @@ function getSymbolKind(node: SynxNode): vscode.SymbolKind {
 }
 
 function getSymbolDetail(node: SynxNode): string {
+  // chain arguments can be the secret (`:secret:default:x`), so none are shown
+  if (node.secret) return '[SECRET]';
   if (node.markers.length > 0) return ':' + node.markers.join(':');
   if (node.rawValue) {
     const v = String(node.rawValue);
@@ -159,11 +165,10 @@ export function createDefinitionProvider(): vscode.Disposable {
         const filePath = currentNode.rawValue.trim();
         const vpos = line.lastIndexOf(filePath);
         if (vpos !== -1 && position.character >= vpos && position.character <= vpos + filePath.length) {
-          const resolved = vscode.Uri.joinPath(
-            vscode.Uri.file(doc.uri.fsPath).with({ path: doc.uri.fsPath.replace(/[^/\\]+$/, '') }),
-            filePath
-          );
-          return new vscode.Location(resolved, new vscode.Position(0, 0));
+          const resolved = resolveIncludePath(path.dirname(doc.uri.fsPath), filePath);
+          if (resolved !== null) {
+            return new vscode.Location(vscode.Uri.file(resolved), new vscode.Position(0, 0));
+          }
         }
       }
 
@@ -189,9 +194,9 @@ export function createReferenceProvider(): vscode.Disposable {
 
       // Find the dotPath of this key
       let targetPath = '';
-      for (const [path, node] of parsed.keyMap) {
+      for (const [keyPath, node] of parsed.keyMap) {
         if (node === currentNode) {
-          targetPath = path;
+          targetPath = keyPath;
           break;
         }
       }
@@ -206,7 +211,7 @@ export function createReferenceProvider(): vscode.Disposable {
 
         // :template {key} references
         if (node.markers.includes('template') && node.rawValue) {
-          const re = new RegExp(`\\{${targetPath.replace('.', '\\.')}\\}`, 'g');
+          const re = new RegExp(`\\{${escapeRegExp(targetPath)}\\}`, 'g');
           let m;
           while ((m = re.exec(node.rawValue)) !== null) {
             const line = doc.lineAt(node.line).text;
@@ -220,7 +225,7 @@ export function createReferenceProvider(): vscode.Disposable {
         // :calc references
         if (node.markers.includes('calc') && node.rawValue) {
           const simpleKey = targetPath.split('.').pop() || targetPath;
-          const re = new RegExp(`\\b${simpleKey}\\b`, 'g');
+          const re = new RegExp(`\\b${escapeRegExp(simpleKey)}\\b`, 'g');
           let m;
           while ((m = re.exec(node.rawValue)) !== null) {
             const line = doc.lineAt(node.line).text;

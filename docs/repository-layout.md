@@ -12,9 +12,9 @@ synx-format/
 
 ├── Cargo.toml                 # Rust workspace root
 
-├── parsers/
+├── parsers/                   # Native ports (no FFI)
 
-│   ├── README.md              # Index: Rust core, TS, C#, tree-sitter
+│   ├── cpp/  dart/  go/  java/  swift/
 
 │   └── dotnet/                # C# library (project Synx.Core; NuGet ID APERTURESyndicate.Synx) + FuzzReplay
 
@@ -24,23 +24,21 @@ synx-format/
 
 │   │   └── src/synxl.rs       # SYNXL (.synxl) reference implementation: readers, writer, JSON/NDJSON
 
+│   ├── synx-format/           # Meta crate re-exporting synx-core
+
 │   ├── synx-cli/              # CLI binary (`synx`)
 
 │   │   └── src/synxl.rs       # `synx synxl parse|validate|convert|split` (streaming)
 
-│   └── synx-lsp/              # Language Server (`synx-lsp`) — LSP over stdio
+│   ├── synx-lsp/              # Language Server (`synx-lsp`) — LSP over stdio
+
+│   └── as-cli/                # `as` — APERTURESyndicate unified CLI
 
 ├── bindings/
 
 │   ├── c-header/              # C ABI + `synx.h` (Rust `synx-c`)
 
-│   ├── cpp/                   # C++17 header `synx/synx.hpp` over `synx-c` (same engine as Rust)
-
-│   ├── go/                    # Go cgo module over `synx-c` (JSON / []byte API)
-
 │   ├── mojo/                  # Mojo wrappers → CPython `synx_native` (same engine as Rust)
-
-│   ├── swift/                 # SwiftPM `Synx` + `CSynx` → `synx-c`
 
 │   ├── kotlin/                # JVM: Gradle `synx-kotlin` + JNA → `synx-c`
 
@@ -57,6 +55,10 @@ synx-format/
 │   ├── mcp/synx-mcp/          # MCP server (Claude Desktop, agents)
 
 │   ├── ai/synx-adapter/       # LangChain / LlamaIndex / JS — SYNX in prompts vs JSON
+
+│   ├── godot/synx-gdscript/   # Pure-GDScript engine (Godot 4 addon)
+
+│   ├── artifacts/             # synx-visualizer for Claude Artifacts
 
 │   ├── vscode/synx-vscode/    # VS Code extension
 
@@ -86,7 +88,9 @@ synx-format/
 
 │   ├── repository-layout.md   # This file
 
-│   ├── guides/                # Long-form guides per locale (+ MCP Desktop, token samples)
+│   ├── anthropic/             # Claude / MCP notes and prompts
+
+│   ├── guides/                # Long-form guide (EN)
 
 
 │   └── spec/                  # Normative specs: SYNX-3.6 (frozen), SYNX-3.7 (`|+`), SYNXL-1 (`.synxl`), EN/RU guides
@@ -95,7 +99,13 @@ synx-format/
 
 │   ├── conformance/           # Canonical SYNX test cases (.synx + .expected.json) + runner
 
-│   └── conformance-synxl/     # Canonical SYNXL cases (.synxl + .expected.json / .expected.error / .expected.diagnostics)
+│   ├── conformance-synxl/     # Canonical SYNXL cases (.synxl + .expected.json / .expected.error / .expected.diagnostics)
+
+│   └── adversarial/           # Hostile-input, differential and regression harness
+
+├── fuzz/                      # Worker binary for tests/adversarial
+
+├── synx_packages/             # WASM marker packages (`synx install`)
 
 ├── examples/                  # Sample .synx files and small demos
 

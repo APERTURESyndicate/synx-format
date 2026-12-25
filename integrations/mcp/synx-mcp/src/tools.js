@@ -7,7 +7,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  applyReplacementsOnce,
+  applyVisibleReplacements,
   assertNoMaskWrittenOverSecret,
   atomicWriteText,
   maskSecretLiterals,
@@ -173,6 +173,8 @@ export function writePath({ path: filePath, text }) {
   try {
     const abs = resolveInSandbox(filePath);
     const current = readIfPresent(abs);
+    // why: nothing is checked for exposure here — a whole-file write carries no old
+    // value over, and refusing one would confirm a guessed secret.
     if (current !== null) assertNoMaskWrittenOverSecret(current, text);
     atomicWriteText(abs, text);
     return { ok: true, path: abs, bytes: Buffer.byteLength(text, 'utf8') };
@@ -185,7 +187,7 @@ export function applyPatch({ path: filePath, replacements }) {
   try {
     const abs = resolveInSandbox(filePath);
     const original = readTextSafe(abs);
-    const next = applyReplacementsOnce(original, replacements);
+    const next = applyVisibleReplacements(original, replacements);
     atomicWriteText(abs, next);
     return { ok: true, path: abs, replacementsApplied: replacements.length };
   } catch (e) {

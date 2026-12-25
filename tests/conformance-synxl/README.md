@@ -243,6 +243,8 @@ One line per diagnostic, **in the order** the reference algorithm would record t
 | `182-leading-space-before-semicolon-is-block-content` | §7.1, §9.1 | `  ; a ; b` (indented) after a record is block content, not a second record — it delegates to SYNX, produces a key `";"`, which is unknown → `UnknownBlockKey`, and the document still has only one record. |
 | `183-indented-line-inside-block-comment` | §4.3 | Every line between `###` markers is ignored, indent included — an ignored line is not an `OrphanBlockLine`. |
 | `184-block-key-line-after-stack-repair` | §11.2, SYNX §8.6 | A block diagnostic reports the line the key is on, including keys that stack repair lifted to the sub-document root. |
+| `187-both-quotes-beside-a-quote` | §7.1, §14.3 | A value holding both quote characters next to a field that ends in one of them. The document reads one way only; written back with the value left bare, its opening quote closes in the next field — a writer must promote it. |
+| `188-both-quotes-edge-nbsp` | §7.1, §14.1, §14.3 | Both quote characters and a U+00A0 at the edge of the value: a `|+` block would drop the space, so the value stays inline. |
 | `900-spec-worked-example` | §10 (verbatim) | Direct transcription of the normative worked example, including schema evolution — anchor case cross-checked against the JSON the spec itself gives for record 1. |
 
 **Total: 67 cases** (15 hard-error, 12 with diagnostics, 40 plain accept).

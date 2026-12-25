@@ -10,6 +10,12 @@ import 'value.dart';
 
 // Resource caps (parity with parser.rs).
 const int maxInputBytes = 16 * 1024 * 1024;
+
+/// Most bytes of the paths the declarations of one document are filed under.
+///
+/// safety: every object with declarations keeps its whole path, so one 1 MiB
+/// key above a thousand marked groups asked for a gigabyte.
+const int maxMetadataPathBytes = 4 * maxInputBytes;
 const int maxLineStarts = 2000000;
 const int maxNestingDepth = 128;
 const int maxMultilineBytes = 1024 * 1024;
@@ -75,6 +81,14 @@ SynxParseResult parse(String rawText) {
   final root = (result.root as SynxObj).map;
   final metadata = result.metadata;
   final stack = <_Frame>[_Frame(-1, _Kind.root, '', 0, 0, root)..path = ''];
+
+  // Bytes of the metadata paths ever filed.
+  var pathBytes = 0;
+  bool hasMetaRoom(String path) => metadata.containsKey(path) || pathBytes + utf8Len(path) <= maxMetadataPathBytes;
+  void declare(String path, String key, SynxMeta meta) {
+    if (!metadata.containsKey(path)) pathBytes += utf8Len(path);
+    metadata.putIfAbsent(path, () => <String, SynxMeta>{})[key] = meta;
+  }
 
   _BlockState? block;
   // Open lists, outermost first.
@@ -322,17 +336,41 @@ SynxParseResult parse(String rawText) {
           }
           final itemIdx = items.length;
           items.add(SynxObj(itemObj));
-          if (stack.length < maxNestingDepth) {
+          // Past the cap the item takes no lines, but keeps its declaration.
+          final stays = stack.length < maxNestingDepth;
+          if (stays || headMeta != null) {
             stack.add(_Frame(indent, _Kind.listItem, lst.key, itemIdx, lst.stackIdx, itemObj));
             // spec: the key on the `- ` line is a key line like the ones under
             // it. Its markers and constraints were read and thrown away:
             // `- token:secret abc` stayed in the clear and `- host:env H` kept
             // the variable's name.
             if (headMeta != null) {
-              metadata.putIfAbsent(_pathOf(stack, stack.length - 1), () => <String, SynxMeta>{})[headKey!] = headMeta;
+              final path = _pathOf(stack, stack.length - 1);
+              if (!hasMetaRoom(path)) {
+                // Over the budget: the item goes with its declarations, not
+                // without them.
+                stack.removeLast();
+                items.removeLast();
+                truncated = true;
+                break;
+              }
+              declare(path, headKey!, headMeta);
             }
+            if (!stays) stack.removeLast();
           }
         } else {
+          final secret = result.mode == SynxMode.active ? _secretItem(valStr) : null;
+          if (secret != null) {
+            // Filed under the item's own path; the frame lives only for that.
+            stack.add(_Frame(indent, _Kind.listItem, lst.key, items.length, lst.stackIdx, SynxObject()));
+            final path = _pathOf(stack, stack.length - 1);
+            stack.removeLast();
+            if (!hasMetaRoom(path)) {
+              truncated = true;
+              break;
+            }
+            declare(path, secret.$1, secret.$2);
+          }
           items.add(castValue(valStr));
         }
         continue;
@@ -372,6 +410,23 @@ SynxParseResult parse(String rawText) {
     final parentIdx = stack.length - 1;
     final parentMap = stack[parentIdx].map;
 
+    // spec: a list holds its `- ` lines; a key line under its key goes to the
+    // object the list is in.
+    // safety: under `keys:secret:geo` / `  US abc` that printed what the marker
+    // was written over. The key goes where it always did and takes the
+    // `:secret` with it.
+    final underSecret = result.mode == SynxMode.active &&
+        lists.any((l) => l.secret && l.indent < indent && l.stackIdx == parentIdx);
+    final declares = underSecret ||
+        result.mode == SynxMode.active &&
+            (parsed.markers.isNotEmpty || parsed.constraints != null || parsed.typeHint != null);
+    // The budget is asked before the line changes anything, so a document cut
+    // here ends on a whole line.
+    if (declares && !hasMetaRoom(_pathOf(stack, parentIdx))) {
+      truncated = true;
+      break;
+    }
+
     if (result.mode == SynxMode.active && metadata.isNotEmpty) {
       final replaced = parentMap[parsed.key];
       if (replaced is SynxObj || replaced is SynxArr) {
@@ -385,14 +440,13 @@ SynxParseResult parse(String rawText) {
       }
     }
 
-    if (result.mode == SynxMode.active &&
-        (parsed.markers.isNotEmpty || parsed.constraints != null || parsed.typeHint != null)) {
-      final path = _pathOf(stack, parentIdx);
-      metadata.putIfAbsent(path, () => <String, SynxMeta>{})[parsed.key] = SynxMeta()
-        ..markers = parsed.markers
+    if (declares) {
+      declare(_pathOf(stack, parentIdx), parsed.key, SynxMeta()
+        // First, where no marker takes it for an argument.
+        ..markers = underSecret && !parsed.isSecret ? ['secret', ...parsed.markers] : parsed.markers
         ..args = parsed.markerArgs
         ..typeHint = parsed.typeHint
-        ..constraints = parsed.constraints;
+        ..constraints = parsed.constraints);
     }
 
     // `|` (3.6) trims each continuation line; `|+` (3.7) keeps the indent
@@ -407,12 +461,12 @@ SynxParseResult parse(String rawText) {
     } else if (isListMarker && parsed.value.isEmpty) {
       // Insert an empty array now so the key exists even if the list stays empty.
       parentMap[parsed.key] = synxArray();
-      lists.add(_ListState(indent, parsed.key, parentIdx));
+      lists.add(_ListState(indent, parsed.key, parentIdx, parsed.isSecret));
     } else if (parsed.value.isEmpty) {
       final next = _nextContentLine(text, pos);
       if (next != null && trimWs(text.substring(next.$1, next.$2)).startsWith('- ')) {
         parentMap[parsed.key] = synxArray();
-        lists.add(_ListState(indent, parsed.key, parentIdx));
+        lists.add(_ListState(indent, parsed.key, parentIdx, parsed.isSecret));
         continue;
       }
       final obj = SynxObject();
@@ -607,7 +661,10 @@ class _ListState {
   final int indent;
   final String key;
   final int stackIdx;
-  _ListState(this.indent, this.key, this.stackIdx);
+
+  /// The key is under `:secret`.
+  final bool secret;
+  _ListState(this.indent, this.key, this.stackIdx, this.secret);
 }
 
 class _ParsedLine {
@@ -618,6 +675,8 @@ class _ParsedLine {
   final List<String> markerArgs;
   final SynxConstraints? constraints;
   _ParsedLine(this.key, this.typeHint, this.value, this.markers, this.markerArgs, this.constraints);
+
+  bool get isSecret => markers.any(SynxMeta.namesSecret);
 }
 
 // ─── line parser ─────────────────────────────────────────────────────────────
@@ -632,6 +691,36 @@ String _stripComment(String val) {
     if (p2 >= 0) r = r.substring(0, p2);
   }
   return trimWsEnd(r);
+}
+
+/// The declaration of a list item that is a text, `- token:secret hunter2` with
+/// nothing nested in it, when it asks for the text to be hidden.
+///
+/// spec: such an item is a text and no key (§8.5), so its markers do nothing.
+///
+/// safety: `:secret` in it is still a request not to print what follows. It is
+/// recorded and the engine masks the item. A text in quotes is one whatever it
+/// says; a name alone (`- admin:secret`) has nothing to hide.
+(String, SynxMeta)? _secretItem(String text) {
+  if (!text.contains(':secret')) return null;
+  final q = text[0];
+  if (text.length >= 2 && (q == '"' || q == "'") && text.endsWith(q)) {
+    // `'token':secret 'hunter2'`: the first quote is closed where the type,
+    // the constraints or the markers begin, so the whole is not one text.
+    final next = text.indexOf(q, 1) + 1;
+    if (next >= text.length || !':(['.contains(text[next])) return null;
+  }
+  final p = _parseLine(text);
+  if (p == null || !p.isSecret) return null;
+  if (p.value.isEmpty && p.markerArgs.isEmpty && !p.markers.contains('default')) return null;
+  return (
+    p.key,
+    SynxMeta()
+      ..markers = p.markers
+      ..args = p.markerArgs
+      ..typeHint = p.typeHint
+      ..constraints = p.constraints
+  );
 }
 
 _ParsedLine? _parseLine(String trimmed) {

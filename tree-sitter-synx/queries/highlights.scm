@@ -5,6 +5,7 @@
 (directive) @keyword
 
 (comment) @comment
+(block_comment) @comment
 
 (key_name) @variable
 (type_cast) @type
@@ -14,3 +15,6 @@
 (list_item "- " @punctuation.delimiter)
 
 (value) @string
+
+(block_indicator) @punctuation.special
+(block_content) @string

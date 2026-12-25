@@ -11,13 +11,11 @@ benchmarks/llm-tests/
 ├── README.md                      # Quick reference
 ├── GUIDE.md                      # Detailed guide (this folder)
 ├── requirements.txt               # Python dependencies
-├── benchmark.bat                  # Windows batch runner
 ├── test_cases.py                  # 250 test cases (125 parsing + 125 generation)
 ├── llm_benchmark.py              # Main benchmark runner with LLM API clients
 ├── format_results.py              # Pretty-print results with progress bars
 ├── update_readme.py               # Auto-update main README
-├── example_results.json           # Example output
-└── parsers/                       # (empty, for future custom parsers)
+└── example_results.json           # Example output
 ```
 
 ## Quick Start (5 minutes)

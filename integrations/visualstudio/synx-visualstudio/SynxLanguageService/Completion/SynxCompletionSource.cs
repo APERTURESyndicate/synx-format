@@ -60,6 +60,9 @@ namespace SynxLanguageService.Completion
             (":prompt",   "prompt:Label ",    "Format subtree for LLM prompt. Output: Label (SYNX):\\n```synx\\n...\\n```"),
             (":vision",   "vision ",          "Metadata marker — image generation intent. Value passes through unchanged"),
             (":audio",    "audio ",           "Metadata marker — audio/TTS generation intent. Value passes through unchanged"),
+            (":replace",  "replace:from:to ", "Replace every occurrence of a substring. Example: slug:replace:_:- hello_world"),
+            (":sort",     "sort\r\n  - ",     "Sort a list: numbers by value, then text. :sort:desc reverses"),
+            (":sum",      "sum\r\n  - ",      "Add up the numeric items of a list"),
         };
 
         private static readonly (string name, string desc)[] Constraints = new[]
@@ -103,7 +106,7 @@ namespace SynxLanguageService.Completion
                 {
                     ("!active",  "!active",              "Enable active mode — markers and constraints become functional"),
                     ("!lock",    "!lock",                "Lock config — prevent external set/add/remove via API"),
-                    ("!static",  "!static",              "Explicit static mode (default if no !active)"),
+                    ("!use",     "!use @scope/name",     "Merge the exports of an installed package"),
                     ("!include", "!include ./file.synx", "Include external file for {} references"),
                     ("!tool",    "!tool",                "Mark config as tool-consumable"),
                     ("!schema",  "!schema",              "Schema envelope hint for validation tools"),

@@ -23,7 +23,7 @@ const MAX_MULTILINE_BLOCK_BYTES: usize = 1024 * 1024;
 /// `- list item` entries per single list.
 const MAX_LIST_ITEMS: usize = 1_048_576;
 
-/// `!include` lines per file.
+/// `!include` lines per file, and `!use` lines.
 const MAX_INCLUDE_DIRECTIVES: usize = 4096;
 
 /// Max comma-separated parts when parsing `[constraints]` enum values.
@@ -263,32 +263,30 @@ fn parse_impl(
                         blk.content.push('\n');
                     }
                     let room = MAX_MULTILINE_BLOCK_BYTES.saturating_sub(blk.content.len());
-                    if room > 0 {
-                        let slice: &str = if blk.preserve_indent {
-                            // `|+` (SYNX 3.7): lock the strip prefix to the
-                            // indent of the first non-empty continuation line,
-                            // then strip exactly that many leading whitespace
-                            // bytes from each subsequent line. Anything beyond
-                            // the base indent is preserved verbatim.
-                            if blk.base_indent < 0 {
-                                blk.base_indent = indent;
-                            }
-                            let strip = blk.base_indent.min(indent) as usize;
-                            let raw_trim_end = raw.trim_end();
-                            let cut = strip_boundary(raw_trim_end, strip);
-                            if cut < raw_trim_end.len() {
-                                &raw_trim_end[cut..]
-                            } else {
-                                ""
-                            }
-                        } else {
-                            trimmed
-                        };
-                        let n = utf8_prefix_len(slice, room);
-                        blk.content.push_str(&slice[..n]);
-                        if n < slice.len() {
-                            truncated_multiline = true;
+                    let slice: &str = if blk.preserve_indent {
+                        // `|+` (SYNX 3.7): lock the strip prefix to the
+                        // indent of the first non-empty continuation line,
+                        // then strip exactly that many leading whitespace
+                        // bytes from each subsequent line. Anything beyond
+                        // the base indent is preserved verbatim.
+                        if blk.base_indent < 0 {
+                            blk.base_indent = indent;
                         }
+                        let strip = blk.base_indent.min(indent) as usize;
+                        let raw_trim_end = raw.trim_end();
+                        let cut = strip_boundary(raw_trim_end, strip);
+                        if cut < raw_trim_end.len() {
+                            &raw_trim_end[cut..]
+                        } else {
+                            ""
+                        }
+                    } else {
+                        trimmed
+                    };
+                    let n = utf8_prefix_len(slice, room);
+                    blk.content.push_str(&slice[..n]);
+                    if n < slice.len() {
+                        truncated_multiline = true;
                     }
                 } else {
                     truncated_multiline = true;
@@ -339,9 +337,9 @@ fn parse_impl(
                 llm = true;
                 continue;
             }
-            if trimmed.starts_with("!include ") {
+            if let Some(rest) = trimmed.strip_prefix("!include ") {
                 if includes.len() < MAX_INCLUDE_DIRECTIVES {
-                    let rest = trimmed[9..].trim();
+                    let rest = rest.trim();
                     let mut parts = rest.splitn(2, char::is_whitespace);
                     let path = parts.next().unwrap_or("").to_string();
                     let alias = parts.next().map(|s| s.trim().to_string()).unwrap_or_else(|| {
@@ -353,9 +351,10 @@ fn parse_impl(
                 }
                 continue;
             }
-            if trimmed.starts_with("!use ") {
-                let rest = trimmed[5..].trim();
-                if rest.starts_with('@') {
+            if let Some(rest) = trimmed.strip_prefix("!use ") {
+                let rest = rest.trim();
+                // Each line is several lookups on disk, found or not.
+                if rest.starts_with('@') && uses.len() < MAX_INCLUDE_DIRECTIVES {
                     // Parse: !use @scope/name [as alias]
                     let mut parts = rest.splitn(2, " as ");
                     let package = parts.next().unwrap_or("").trim().to_string();
@@ -369,9 +368,8 @@ fn parse_impl(
                 }
                 continue;
             }
-            if trimmed.starts_with("#!mode:") {
-                let declared = trimmed.splitn(2, ':').nth(1).unwrap_or("static").trim();
-                mode = if declared == "active" { Mode::Active } else { Mode::Static };
+            if let Some(declared) = trimmed.strip_prefix("#!mode:") {
+                mode = if declared.trim() == "active" { Mode::Active } else { Mode::Static };
                 continue;
             }
         }
@@ -391,7 +389,7 @@ fn parse_impl(
         }
 
         // Continue list items
-        if trimmed.starts_with("- ") {
+        if let Some(item_text) = trimmed.strip_prefix("- ") {
             // The list this item belongs to: the innermost open one whose key
             // sits to the left of the dash. Lists nested deeper than the dash
             // end here — but only when a list does take the line; a dash no
@@ -409,11 +407,11 @@ fn parse_impl(
                     // any object nested inside it. Popping only `ListItem`
                     // frames stopped at a nested `sub` object, so the next
                     // item's keys were looked up through `sub` and dropped.
-                    while stack.len() > 1 && stack.last().map_or(false, |(d, _)| *d >= indent) {
+                    while stack.len() > 1 && stack.last().is_some_and(|(d, _)| *d >= indent) {
                         pop_frame(&mut stack, &mut nav_cache);
                     }
 
-                    let val_str = strip_comment(trim_ws(&trimmed[2..]));
+                    let val_str = strip_comment(trim_ws(item_text));
 
                     // Peek the next line of content — if it is more deeply
                     // indented and not a `- ` continuation, this item is an
@@ -482,12 +480,20 @@ fn parse_impl(
                                 arr.push(Value::Object(item_obj));
                                 item_frame = Some(item_idx);
                             } else {
+                                if mode == Mode::Active {
+                                    if let Some(secret) = secret_item(val_str) {
+                                        head_meta = Some(secret);
+                                        item_frame = Some(arr.len());
+                                    }
+                                }
                                 arr.push(cast(val_str));
                             }
                         }
                     }
                     if let Some(item_idx) = item_frame {
-                        if stack.len() < MAX_PARSE_NESTING_DEPTH {
+                        if stack.len() < MAX_PARSE_NESTING_DEPTH || head_meta.is_some() {
+                            // Only an item that lines are nested in stays open.
+                            let stays = nested && stack.len() < MAX_PARSE_NESTING_DEPTH;
                             push_frame(&mut stack, &mut nav_cache, (indent, StackEntry::ListItem { list_key, list_slot, item_idx, parent: list_stack_idx }));
                             // spec: the key on the `- ` line is a key line like the
                             // ones under it. Its markers and constraints were read
@@ -507,6 +513,9 @@ fn parse_impl(
                                     break;
                                 }
                             }
+                            if !stays {
+                                pop_frame(&mut stack, &mut nav_cache);
+                            }
                         }
                     }
 
@@ -516,7 +525,7 @@ fn parse_impl(
         } else {
             // Close every list a non-item line is at-or-below the indent of.
             let mut close = false;
-            while lists.last().map_or(false, |lst| indent <= lst.indent) {
+            while lists.last().is_some_and(|lst| indent <= lst.indent) {
                 lists.pop();
                 close = true;
             }
@@ -559,10 +568,18 @@ fn parse_impl(
                 }
             }
 
-            let declares = mode == Mode::Active
-                && (!parsed.markers.is_empty()
-                    || parsed.constraints.is_some()
-                    || parsed.type_hint.is_some());
+            // spec: a list holds its `- ` lines; a key line under its key goes
+            // to the object the list is in.
+            // safety: under `keys:secret:geo` / `  US abc` that printed what
+            // the marker was written over. The key goes where it always did
+            // and takes the `:secret` with it.
+            let under_secret = mode == Mode::Active
+                && lists.iter().any(|lst| lst.secret && lst.indent < indent && lst.stack_idx == parent_idx);
+            let declares = under_secret
+                || mode == Mode::Active
+                    && (!parsed.markers.is_empty()
+                        || parsed.constraints.is_some()
+                        || parsed.type_hint.is_some());
             // The budget is checked before the line changes anything, so a
             // document cut here ends on a whole line.
             if declares && !meta_book.has_room(&metadata, &stack, &mut nav_cache) {
@@ -578,7 +595,7 @@ fn parse_impl(
             if mode == Mode::Active && !metadata.is_empty() {
                 let replaces_tree = navigate_cached(&mut root, &stack, parent_idx, &mut nav_cache)
                     .and_then(|m| m.get(parsed.key))
-                    .map_or(false, |v| matches!(v, Value::Object(_) | Value::Array(_)));
+                    .is_some_and(|v| matches!(v, Value::Object(_) | Value::Array(_)));
                 if replaces_tree {
                     if !nav_cache.meta_path_valid {
                         fill_path(&stack, &mut nav_cache.meta_path);
@@ -595,12 +612,16 @@ fn parse_impl(
 
             // Save metadata if in active mode
             if declares {
-                let meta = Meta {
+                let mut meta = Meta {
                     markers: parsed.markers.to_strings(),
                     args: std::mem::take(&mut parsed.marker_args),
                     type_hint: parsed.type_hint.map(str::to_string),
                     constraints: parsed.constraints.take(),
                 };
+                if under_secret && !meta.is_secret() {
+                    // First, where no marker takes it for an argument.
+                    meta.markers.insert(0, "secret".to_string());
+                }
                 if !meta_book.record(&mut metadata, &stack, &mut nav_cache, parsed.key, meta) {
                     truncated_multiline = true;
                     break;
@@ -621,7 +642,7 @@ fn parse_impl(
                     &mut root,
                     &stack,
                     parent_idx,
-                    &parsed.key,
+                    parsed.key,
                     Value::String(String::new()),
                     &mut nav_cache,
                 );
@@ -640,7 +661,7 @@ fn parse_impl(
                     &mut root,
                     &stack,
                     parent_idx,
-                    &parsed.key,
+                    parsed.key,
                     Value::Array(Vec::new()),
                     &mut nav_cache,
                 );
@@ -649,6 +670,7 @@ fn parse_impl(
                     key: parsed.key,
                     stack_idx: parent_idx,
                     slot,
+                    secret: parsed.markers.has_secret(),
                 });
             } else if parsed.value.is_empty() {
                 // Peek ahead for list
@@ -659,7 +681,7 @@ fn parse_impl(
                             &mut root,
                             &stack,
                             parent_idx,
-                            &parsed.key,
+                            parsed.key,
                             Value::Array(Vec::new()),
                             &mut nav_cache,
                         );
@@ -668,6 +690,7 @@ fn parse_impl(
                             key: parsed.key,
                             stack_idx: parent_idx,
                             slot,
+                            secret: parsed.markers.has_secret(),
                         });
                         continue;
                     }
@@ -677,7 +700,7 @@ fn parse_impl(
                     &mut root,
                     &stack,
                     parent_idx,
-                    &parsed.key,
+                    parsed.key,
                     Value::Object(Map::default()),
                     &mut nav_cache,
                 );
@@ -860,6 +883,8 @@ struct ListState<'a> {
     stack_idx: usize,
     /// Position of the list's key in its parent object.
     slot: usize,
+    /// The key is under `:secret`.
+    secret: bool,
 }
 
 /// One key line, borrowed from the source text.
@@ -928,13 +953,17 @@ impl<'a> MarkerChain<'a> {
         self.seen & Self::INHERIT != 0
     }
 
+    pub(crate) fn has_secret(&self) -> bool {
+        self.iter().any(crate::value::names_secret)
+    }
+
     /// A marker that makes a key without a value a list.
     pub(crate) fn opens_list(&self) -> bool {
         self.seen & Self::LIST != 0
     }
 
     /// The chain as the metadata keeps it.
-    pub(crate) fn to_strings(&self) -> Vec<String> {
+    pub(crate) fn to_strings(self) -> Vec<String> {
         let mut out = Vec::with_capacity(self.segments);
         out.extend(self.iter().map(str::to_string));
         out
@@ -1324,6 +1353,36 @@ pub(crate) fn parse_line(trimmed: &str) -> Option<ParsedLine<'_>> {
     })
 }
 
+/// The declaration of a list item that is a text, `- token:secret hunter2`
+/// with nothing nested in it, when it asks for the text to be hidden.
+///
+/// spec: such an item is a text and no key (§8.5), so its markers do nothing.
+/// safety: `:secret` in it is still a request not to print what follows. It
+/// is recorded, and the engine masks the item. A text in quotes is one
+/// whatever it says, unless the first quote is closed where a declaration
+/// begins (`'token':secret 'hunter2'`, `'token'(string):secret 'hunter2'`); a name alone (`- admin:secret`) has nothing to hide.
+pub(crate) fn secret_item(text: &str) -> Option<(&str, Meta)> {
+    memchr::memmem::find(text.as_bytes(), b":secret")?;
+    if let [first @ (b'"' | b'\''), .., last] = text.as_bytes() {
+        let named = memchr(*first, &text.as_bytes()[1..])
+            .is_some_and(|end| matches!(text.as_bytes().get(end + 2), Some(b':' | b'(' | b'[')));
+        if first == last && !named {
+            return None;
+        }
+    }
+    let parsed = parse_line(text)?;
+    let holds = !parsed.value.is_empty()
+        || !parsed.marker_args.is_empty()
+        || parsed.markers.iter().any(|m| m == "default");
+    let meta = Meta {
+        markers: parsed.markers.to_strings(),
+        args: parsed.marker_args,
+        type_hint: parsed.type_hint.map(str::to_string),
+        constraints: parsed.constraints,
+    };
+    (holds && meta.is_secret()).then_some((parsed.key, meta))
+}
+
 /// `digits[.digits]` — a `:random` weight.
 fn is_weight(s: &str) -> bool {
     let (whole, frac) = match s.split_once('.') {
@@ -1331,7 +1390,7 @@ fn is_weight(s: &str) -> bool {
         None => (s, None),
     };
     let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
-    digits(whole) && frac.map_or(true, digits)
+    digits(whole) && frac.is_none_or(digits)
 }
 
 /// A `[min:…]` / `[max:…]` bound: a finite number. `inf` and `nan` parse as
@@ -1414,14 +1473,14 @@ pub(crate) fn cast(val: &str) -> Value {
             if bytes[start] >= b'0' && bytes[start] <= b'9' {
                 let mut dot_pos = None;
                 let mut all_numeric = true;
-                for j in start..len {
-                    if bytes[j] == b'.' {
+                for (j, &b) in bytes.iter().enumerate().skip(start) {
+                    if b == b'.' {
                         if dot_pos.is_some() {
                             all_numeric = false;
                             break;
                         }
                         dot_pos = Some(j);
-                    } else if bytes[j] < b'0' || bytes[j] > b'9' {
+                    } else if !b.is_ascii_digit() {
                         all_numeric = false;
                         break;
                     }
@@ -1852,7 +1911,7 @@ mod tests {
         // Pathological input: one key per line, increasing indentation each time,
         // with empty values so every line would normally create a new nested object.
         let mut s = String::new();
-        for i in 0..(MAX_PARSE_NESTING_DEPTH as usize + 64) {
+        for i in 0..(MAX_PARSE_NESTING_DEPTH + 64) {
             s.push_str(&" ".repeat(i));
             s.push_str(&format!("k{i}\n"));
         }
@@ -2373,5 +2432,22 @@ mod equivalence_tests {
         // Many bytes, few lines: counted, not cut.
         let wide = format!("k {}\nlast 1\n", "v".repeat(MAX_LINE_STARTS + 10));
         assert_eq!(find_parse_end_bytes(wide.as_bytes()), wide.len());
+    }
+
+    // The newline before a line could take the last byte a block has room
+    // for; the line was then dropped and nothing said so.
+    #[test]
+    fn a_line_lost_from_a_full_block_is_reported() {
+        for spare in 0..4 {
+            let first = "x".repeat(MAX_MULTILINE_BLOCK_BYTES - spare);
+            for (opener, line, needed) in [("|", "ab", 3), ("|+", "ab", 3), ("|", "é", 3), ("|", "a", 2)] {
+                let r = parse(&format!("k {}\n  {}\n  {}\nafter 1\n", opener, first, line));
+                assert_eq!(r.truncated, spare < needed, "{} spare, {} {:?}", spare, opener, line);
+                let k = r.root["k"].as_str().unwrap();
+                assert!(k.len() <= MAX_MULTILINE_BLOCK_BYTES);
+                assert_eq!(k.ends_with(line), !r.truncated);
+                assert_eq!(r.root["after"], Value::Int(1));
+            }
+        }
     }
 }

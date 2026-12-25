@@ -30,7 +30,7 @@ synx create
 
 1. Add the marker name to the JSON array in `synx_markers()`
 2. Add a `match` arm in `synx_apply()` with your logic
-3. Rebuild with `build.bat` (Windows) or `build.sh` (Linux/macOS)
+3. Rebuild with `build.sh` (on Windows, run the `cargo build` command above)
 
 ## ABI v1
 

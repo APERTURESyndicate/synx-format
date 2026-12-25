@@ -107,7 +107,8 @@ struct JailResult {
     std::filesystem::path path;
     std::string error;
 };
-JailResult jail_path(std::string_view base, std::string_view file_path);
+/// The path in the error text is `shown`.
+JailResult jail_path(std::string_view base, std::string_view file_path, std::string_view shown);
 /// `SECURITY: file too large …`, or empty.
 std::string check_file_size(const std::filesystem::path& p);
 /// Read a UTF-8 text file; on failure `error` holds Rust's normalised message.
@@ -115,7 +116,8 @@ bool read_text(const std::filesystem::path& p, std::string_view ctx, std::string
 std::filesystem::path path_from_utf8(std::string_view s);
 std::string path_to_utf8(const std::filesystem::path& p);
 /// Parse, and resolve an `!active` file with the include depth bumped.
-Value load_synx_file(const std::string& text, const std::filesystem::path& file, const Options& options);
+Value load_synx_file(const std::string& text, const std::filesystem::path& file, const Options& options,
+                     bool in_secret);
 
 /// Read a file for `:include`, `!include`, `!use` or `:watch` within the
 /// resolve's read budget; `error` is synx-core's portable text.
@@ -123,10 +125,18 @@ bool read_budgeted(const std::filesystem::path& p, std::string_view shown, std::
 /// Read and resolve the document at `full` (`shown`: as the document wrote it),
 /// or refuse a file already being resolved (a cycle) and reads past the budget.
 bool include_file(const std::filesystem::path& full, std::string_view shown, const Options& options, Value& out,
-                  std::string& error);
+                  std::string& error, bool in_secret = false);
+
+/// Whether this top-level resolve may use the lock at `p`, decided once.
+bool lock_usable(const std::filesystem::path& p);
+/// `:once` values of locks that may not be used, for the top-level resolve.
+std::unordered_map<std::string, std::string>& unsaved_once_values();
 
 /// Take `bytes` from the expansion budget; false once it is spent (and it stays spent).
 bool charge_expansion(size_t bytes) noexcept;
+
+/// What the items of a copied `key:split` text will cost against the budget.
+size_t split_cost(const Value* value, const Meta& meta);
 /// Bytes of the expansion budget not yet spent.
 size_t expansion_room() noexcept;
 /// What copying a value costs, and how many levels of objects and lists it nests.
@@ -150,7 +160,10 @@ bool has_nested_quantifier(std::string_view pattern);
 bool pattern_rejects(const std::string& pattern, const std::string& s);
 
 /// The error a value earns against its constraints, or nullopt.
-std::optional<std::string> constraint_violation(std::string_view key, const Value& val, const Constraints& c);
+/// `in_secret`: the value lies in a group under `:secret`, so a number is not
+/// quoted although it is not masked yet.
+std::optional<std::string> constraint_violation(std::string_view key, const Value& val, const Constraints& c,
+                                                bool in_secret = false);
 
 /// Key substitution facts about the root that hold for one resolution.
 struct CalcScope {
@@ -178,10 +191,11 @@ struct Resolver {
     const CalcScope& calc_scope;
     SecretOriginals& secret_originals;
 
-    void resolve_value(Value& value, std::string& path, size_t depth);
+    /// `in_secret`: the object lies in a group under `:secret`.
+    void resolve_value(Value& value, std::string& path, size_t depth, bool in_secret);
     /// `depth`: how many levels below the root `map` sits.
     void apply_markers(Object& map, size_t index, const ObjectLookup& local, const Meta& meta,
-                       const std::string& path, size_t depth);
+                       const std::string& path, size_t depth, bool in_secret);
     /// nullopt when the text would pass `cap` bytes.
     std::optional<std::string> resolve_interpolation(std::string_view tpl, const ObjectLookup& local,
                                                      size_t cap) const;

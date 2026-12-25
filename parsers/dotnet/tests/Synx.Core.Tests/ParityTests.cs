@@ -34,7 +34,7 @@ public class ParityTests
         { "sec_novalue", "!active\ns:secret\n",
             "{\"s\":{}}" },
         { "sec_chain", "!active\nf:secret:format:%05d 5\nd:secret:default:abc null\nw:secret:watch nope.txt\nc:secret:calc 2 * 21\nlater {f} {d} {c}\nn:secret 007\n",
-            "{\"c\":\"[SECRET]\",\"d\":\"[SECRET]\",\"f\":\"[SECRET]\",\"later\":\"[SECRET] [SECRET] [SECRET]\",\"n\":\"[SECRET]\",\"w\":\"WATCH_ERR: file not found: nope.txt\"}" },
+            "{\"c\":\"[SECRET]\",\"d\":\"[SECRET]\",\"f\":\"[SECRET]\",\"later\":\"[SECRET] [SECRET] [SECRET]\",\"n\":\"[SECRET]\",\"w\":\"WATCH_ERR: file not found: [SECRET]\"}" },
         { "sec_after", "!active\npassword:secret hunter2\nleak {password}\nref:ref password\nali:alias password\njoined:join\n  - a\n  - {password}\n",
             "{\"ali\":\"[SECRET]\",\"joined\":\"a,[SECRET]\",\"leak\":\"[SECRET]\",\"password\":\"[SECRET]\",\"ref\":\"[SECRET]\"}" },
         { "item_secret", "!active\nusers\n  - password:secret hunter2\n    name bob\n",

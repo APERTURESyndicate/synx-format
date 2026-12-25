@@ -662,3 +662,24 @@ describe('3.8.0 — hostile documents end cleanly', () => {
     expect(Synx.format(out)).toBe(out);
   });
 });
+
+// spec: the reader drops these keys with everything under them; every writer
+// renames them, as synx-core does.
+describe('stringify and keys the reader refuses', () => {
+  const data = JSON.parse('{"constructor":1,"prototype_":0,"prototype":2,"a":{"__proto__":3},"l":[{"constructor":4,"x":5}]}');
+
+  test('they are renamed with a trailing _, a taken name gets a number', () => {
+    const back = Synx.parse(Synx.stringify(data));
+    expect(JSON.parse(Synx.toJSON(back, false))).toEqual(
+      { constructor_: 1, prototype_: 0, prototype__2: 2, a: { __proto___: 3 }, l: [{ constructor_: 4, x: 5 }] });
+  });
+
+  test('so does a decompiled .synxb that holds them', () => {
+    // string table ["constructor"], root object { constructor: 7 }
+    const name = [...Buffer.from('constructor')];
+    const payload = Buffer.from([1, name.length, ...name, 0x07, 1, 0, 0x03, 14]);
+    const header = Buffer.from([0x53, 0x59, 0x4e, 0x58, 0x42, 1, 0, payload.length, 0, 0, 0]);
+    const bin = Buffer.concat([header, require('zlib').deflateRawSync(payload)]);
+    expect(Synx.decompile(bin)).toBe('constructor_ 7\n');
+  });
+});

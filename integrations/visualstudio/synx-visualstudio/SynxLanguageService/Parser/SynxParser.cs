@@ -32,12 +32,47 @@ namespace SynxLanguageService.Parser
         public string[] Lines { get; set; } = Array.Empty<string>();
     }
 
+    public enum LineKind { Code, BlockText, Comment }
+
     public static class SynxParser
     {
         private static readonly Regex ModeRe = new(@"^!(active|static)\s*$");
-        private static readonly Regex DirectiveRe = new(@"^!(active|static|lock|tool|schema|llm|include\b.*)$");
+        // `!static` is not a directive of the core; files frozen by earlier versions carry it.
+        private static readonly Regex DirectiveRe = new(@"^!(?:(?:active|static|lock|tool|schema|llm)$|(?:include|use) )");
         private static readonly Regex ListRe = new(@"^(\s*)-\s+(.*)$");
-        private static readonly Regex KeyRe = new(@"^(\s*)([^\s\[:#/!\-(][^\s\[:(]*)(?:\((\w+)\))?(?:\[([^\]]*)\])?((?::[a-zA-Z_]\w*)*)(?:\s+(.*))?$");
+        private static readonly Regex KeyRe = new(@"^(\s*)([^\s\[:#/!\-(][^\s\[:(]*)(?:\(([\w:]+)\))?(?:\[((?:[^\[\]]|\[[^\]]*\])*)\])?((?::[^\s:]*)*)(?:\s+(.*))?$");
+        private static readonly Regex BlockOpenerRe = new(@"^\s*[^\s\[:#/!\-(][^\s\[:(]*(?:\([\w:]+\))?(?:\[(?:[^\[\]]|\[[^\]]*\])*\])?(?::[^\s:]*)*\s+\|\+?\s*$");
+
+        // The core nests no deeper and reads no longer chain. Outlining and
+        // ResolveNode recurse, and a stack overflow takes Visual Studio with it.
+        private const int MaxNestingDepth = 128;
+        private const int MaxMarkerChainSegments = 512;
+
+        /// <summary>
+        /// Lines that are text rather than SYNX: the body of a `|` / `|+` block
+        /// and everything between `###` fences, fences included.
+        /// </summary>
+        public static LineKind[] LineKinds(string[] lines)
+        {
+            var result = new LineKind[lines.Length];
+            int blockIndent = -1;
+            bool inComment = false;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                var trimmed = lines[i].Trim();
+                if (trimmed.Length == 0) continue;
+                int indent = lines[i].Length - lines[i].TrimStart().Length;
+                if (blockIndent >= 0)
+                {
+                    if (indent > blockIndent) { result[i] = LineKind.BlockText; continue; }
+                    blockIndent = -1;
+                }
+                if (trimmed == "###") { inComment = !inComment; result[i] = LineKind.Comment; continue; }
+                if (inComment) { result[i] = LineKind.Comment; continue; }
+                if (BlockOpenerRe.IsMatch(lines[i])) blockIndent = indent;
+            }
+            return result;
+        }
 
         public static ParsedDoc Parse(string text)
         {
@@ -46,13 +81,20 @@ namespace SynxLanguageService.Parser
             doc.Lines = lines;
 
             var stack = new Stack<(int indent, SynxNode node)>();
+            var kinds = LineKinds(lines);
 
             for (int i = 0; i < lines.Length; i++)
             {
                 var line = lines[i];
                 var trimmed = line.TrimStart();
 
-                if (string.IsNullOrWhiteSpace(trimmed)) continue;
+                if (kinds[i] != LineKind.Code || string.IsNullOrWhiteSpace(trimmed)) continue;
+                if (trimmed.StartsWith("#!mode:"))
+                {
+                    doc.Mode = trimmed.Substring("#!mode:".Length).Trim() == "active" ? "active" : "static";
+                    doc.ModeLine = i;
+                    continue;
+                }
                 if (trimmed.StartsWith("#") || trimmed.StartsWith("//")) continue;
 
                 var modeMatch = ModeRe.Match(trimmed);
@@ -124,7 +166,7 @@ namespace SynxLanguageService.Parser
                 if (!string.IsNullOrEmpty(keyMatch.Groups[5].Value))
                 {
                     var parts = keyMatch.Groups[5].Value.Split(':')
-                        .Where(p => !string.IsNullOrEmpty(p)).ToList();
+                        .Where(p => !string.IsNullOrEmpty(p)).Take(MaxMarkerChainSegments).ToList();
 
                     foreach (var part in parts)
                         node.Markers.Add(part);
@@ -140,7 +182,7 @@ namespace SynxLanguageService.Parser
                     doc.Nodes.Add(node);
 
                 doc.AllNodes.Add(node);
-                stack.Push((indent, node));
+                if (stack.Count < MaxNestingDepth) stack.Push((indent, node));
 
                 // Build key map with dot path
                 var path = BuildPath(node);

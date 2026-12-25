@@ -278,7 +278,7 @@ fn cmd_validate(file: PathBuf, constraints: bool, strict: bool) {
         let mut reader = SynxlStreamReader::with_options(input, opts)?;
         let mut records = 0usize;
         let mut diagnostics = 0usize;
-        while let Some(item) = reader.next() {
+        for item in reader.by_ref() {
             // §11.1 — a hard error aborts the document; no partial result.
             let rec = item?;
             diagnostics += rec.diagnostics.len();
@@ -609,7 +609,7 @@ fn synxl_to_json(
     if !ndjson {
         out.write_all(b"[").map_err(write_err)?;
     }
-    while let Some(item) = reader.next() {
+    for item in reader.by_ref() {
         let rec = item?;
         report_diagnostics(label, &rec.diagnostics);
         // §12.2 — the NDJSON line of a single record is exactly its canonical
@@ -945,7 +945,7 @@ fn check_field_name(name: &str) -> Result<(), String> {
 fn ensure_inline_field(names: &[String], fields: &mut Vec<FieldDecl>) -> Option<String> {
     if !fields.is_empty() && fields.iter().all(|f| f.block) {
         let mut name = "_index".to_string();
-        while names.iter().any(|n| *n == name) {
+        while names.contains(&name) {
             name.push('_');
         }
         fields.insert(0, make_decl(&name, Some("int"), false));
@@ -1534,8 +1534,8 @@ fn temp_sibling(path: &Path) -> PathBuf {
 /// Only needed for an un-rewindable sink; a file target is made atomic by
 /// [`AtomicOutput`] instead, and pays no second pass.
 fn precheck(reopen: Reopen<'_>) -> Result<(), CmdError> {
-    let mut reader = SynxlStreamReader::new(reopen()?)?;
-    while let Some(item) = reader.next() {
+    let reader = SynxlStreamReader::new(reopen()?)?;
+    for item in reader {
         item?;
     }
     Ok(())

@@ -225,6 +225,8 @@ private struct ListState {
     var indent: Int
     var key: String
     var stackIdx: Int
+    /// The key is under `:secret`.
+    var secret: Bool
 }
 
 private struct Parser {
@@ -241,6 +243,10 @@ private struct Parser {
     var lists: [ListState] = []
     var metaPath = ""
     var metaPathValid = false
+    /// Bytes of the metadata paths ever filed (see `maxMetadataPathBytes`).
+    var pathBytes = 0
+    /// The budget ran out: nothing further is read.
+    var stopped = false
 
     init(_ b: UnsafeBufferPointer<UInt8>, _ root: MObject, _ result: SynxParseResult) {
         self.b = b
@@ -387,6 +393,23 @@ private struct Parser {
 
     // MARK: tree
 
+    // safety: every object with declarations keeps its whole path, so one 1 MiB
+    // key above a thousand marked groups asked for a gigabyte.
+    static let maxMetadataPathBytes = 64 * 1024 * 1024
+
+    /// Does a declaration at the current path still fit the budget?
+    mutating func hasMetaRoom() -> Bool {
+        let path = currentMetaPath()
+        return result.metadata.position(of: path) != nil || pathBytes + path.utf8.count <= Parser.maxMetadataPathBytes
+    }
+
+    /// File `meta` for `key` under the current path.
+    mutating func declare(_ key: String, _ meta: SynxMeta) {
+        let path = currentMetaPath()
+        if result.metadata.position(of: path) == nil { pathBytes += path.utf8.count }
+        result.metadata.update(path, default: SynxMetaMap()) { $0[key] = meta }
+    }
+
     mutating func popFrame() {
         stack.removeLast()
         metaPathValid = false
@@ -465,6 +488,34 @@ private struct Parser {
         return digits(s)
     }
 
+    /// The declaration of a list item that is a text, `- token:secret hunter2`
+    /// with nothing nested in it, when it asks for the text to be hidden.
+    ///
+    /// spec: such an item is a text and no key (§8.5), so its markers do nothing.
+    /// safety: `:secret` in it is still a request not to print what follows. It
+    /// is recorded and the engine masks the item. A text in quotes is one
+    /// whatever it says; a name alone (`- admin:secret`) has nothing to hide.
+    private func secretItem(_ t: Range<Int>) -> (String, SynxMeta)? {
+        let text = str(t)
+        let u = text.utf8
+        if !text.bytesContains(":secret") { return nil }
+        if u.count >= 2, let q = u.first, q == 0x22 || q == 0x27, u.reversed().first == q {
+            // `'token':secret 'hunter2'`: the first quote is closed where the
+            // markers begin, so the whole is not one text in quotes.
+            guard let end = u.dropFirst().firstIndex(of: q) else { return nil }
+            let next = u.index(after: end)
+            if next == u.endIndex || ![0x3A, 0x28, 0x5B].contains(u[next]) { return nil }
+        }
+        guard let p = parseLine(t) else { return nil }
+        var m = SynxMeta()
+        m.markers = p.markers.map(str)
+        m.args = p.markerArgs
+        m.typeHint = p.typeHint.map(str)
+        m.constraints = p.constraints
+        let holds = !p.value.isEmpty || !m.args.isEmpty || m.hasMarker("default")
+        return holds && m.isSecret ? (str(p.key), m) : nil
+    }
+
     mutating func handleListItem(_ t: Range<Int>, _ indent: Int, _ pos: Int) {
         // Pop every frame of the previous item — its own and any object nested in it.
         while stack.count > 1 && stack[stack.count - 1].indent >= indent { popFrame() }
@@ -518,26 +569,70 @@ private struct Parser {
             }
             let itemIdx = arr.items.count
             arr.items.append(.object(item))
-            if stack.count < SynxParser.maxNestingDepth {
+            let stays = stack.count < SynxParser.maxNestingDepth
+            if stays || head != nil {
                 pushFrame(Frame(indent: indent, kind: .listItem, key: ls.key, itemIdx: itemIdx, parent: ls.stackIdx, obj: item))
                 // spec: the key on the `- ` line is a key line like the ones under
                 // it. Its markers and constraints were read and thrown away:
                 // `- token:secret abc` stayed in the clear and `- host:env H` kept
                 // the variable's name.
                 if let (k, m) = head {
-                    let path = currentMetaPath()
-                    result.metadata.update(path, default: SynxMetaMap()) { $0[k] = m }
+                    if !hasMetaRoom() {
+                        // Over the budget: the item goes with its declarations,
+                        // not without them.
+                        popFrame()
+                        arr.items.removeLast()
+                        result.truncated = true
+                        stopped = true
+                        return
+                    }
+                    declare(k, m)
                 }
+                // why: only an item that lines are nested in stays open.
+                if !stays { popFrame() }
             }
         } else {
+            let secret = result.mode == .active ? secretItem(valStr) : nil
+            let itemIdx = arr.items.count
             arr.items.append(SynxCast.cast(UnsafeBufferPointer(rebasing: b[valStr])))
+            if let (k, m) = secret {
+                // why: the declaration is filed under the item's own path.
+                pushFrame(Frame(indent: indent, kind: .listItem, key: ls.key, itemIdx: itemIdx, parent: ls.stackIdx, obj: MObject()))
+                let room = hasMetaRoom()
+                if room { declare(k, m) }
+                popFrame()
+                if !room {
+                    arr.items.removeLast()
+                    result.truncated = true
+                    stopped = true
+                }
+            }
         }
     }
+
+    private func hasSecret(_ p: ParsedLine) -> Bool { p.markers.contains { SynxMeta.namesSecret(str($0)) } }
 
     mutating func handleKeyLine(_ p: ParsedLine, _ key: String, _ indent: Int, _ pos: Int) {
         while stack.count > 1 && stack[stack.count - 1].indent >= indent { popFrame() }
         let parentIdx = stack.count - 1
         let parent = stack[parentIdx].obj
+
+        // spec: a list holds its `- ` lines; a key line under its key goes to
+        // the object the list is in.
+        // safety: under `keys:secret:geo` / `  US abc` that printed what the
+        // marker was written over. The key goes where it always did and takes
+        // the `:secret` with it.
+        let underSecret = result.mode == .active
+            && lists.contains { $0.secret && $0.indent < indent && $0.stackIdx == parentIdx }
+        let declares = underSecret
+            || (result.mode == .active && (!p.markers.isEmpty || p.constraints != nil || p.typeHint != nil))
+        // The budget is asked before the line changes anything, so a document
+        // cut here ends on a whole line.
+        if declares && !hasMetaRoom() {
+            result.truncated = true
+            stopped = true
+            return
+        }
 
         // A key that replaces an object or a list replaces its declarations too.
         if result.mode == .active && !result.metadata.isEmpty, let at = parent.find(key), parent.values[at].isObjectOrArray {
@@ -550,14 +645,15 @@ private struct Parser {
             }
         }
 
-        if result.mode == .active && (!p.markers.isEmpty || p.constraints != nil || p.typeHint != nil) {
+        if declares {
             var m = SynxMeta()
             m.markers = p.markers.map(str)
             m.args = p.markerArgs
             m.typeHint = p.typeHint.map(str)
             m.constraints = p.constraints
-            let path = currentMetaPath()
-            result.metadata.update(path, default: SynxMetaMap()) { $0[key] = m }
+            // First, where no marker takes it for an argument.
+            if underSecret && !m.isSecret { m.markers.insert("secret", at: 0) }
+            declare(key, m)
         }
 
         let isBlock = eq(p.value, "|") || eq(p.value, "|+")
@@ -569,11 +665,11 @@ private struct Parser {
         } else if isListMarker && p.value.isEmpty {
             // The key exists even when the list stays empty.
             parent.set(key, .array(MArray()))
-            lists.append(ListState(indent: indent, key: key, stackIdx: parentIdx))
+            lists.append(ListState(indent: indent, key: key, stackIdx: parentIdx, secret: hasSecret(p)))
         } else if p.value.isEmpty {
             if let peek = nextContentLine(pos), startsWith(trimRange(b, peek.lowerBound, peek.upperBound), "- ") {
                 parent.set(key, .array(MArray()))
-                lists.append(ListState(indent: indent, key: key, stackIdx: parentIdx))
+                lists.append(ListState(indent: indent, key: key, stackIdx: parentIdx, secret: hasSecret(p)))
                 return
             }
             let child = MObject()
@@ -601,7 +697,7 @@ private struct Parser {
         var droppedBelow: Int? = nil
         let total = b.count
         var pos = 0
-        while pos <= total {
+        while pos <= total && !stopped {
             let start = pos
             var nl = start
             while nl < total && b[nl] != 0x0A { nl += 1 }

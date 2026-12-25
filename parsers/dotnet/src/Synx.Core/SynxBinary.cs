@@ -77,7 +77,10 @@ internal static class SynxBinary
     {
         var st = new StringTable();
         st.CollectValue(result.Root);
-        var hasMeta = !resolved && result.Metadata.Count > 0;
+        // What is resolved after it is read back needs its `!include` lines and its order
+        // whether or not a key of its own has a marker.
+        var unresolved = !resolved && result.Mode == SynxMode.Active;
+        var hasMeta = !resolved && result.Metadata.Count > 0 || unresolved && result.Includes.Count > 0;
         if (hasMeta)
         {
             st.CollectMetadata(result.Metadata);
@@ -87,7 +90,7 @@ internal static class SynxBinary
 
         var payload = new Writer(1024);
         st.Encode(payload);
-        EncodeValue(payload, result.Root, st);
+        EncodeValue(payload, result.Root, st, hasMeta || unresolved);
         if (hasMeta)
         {
             EncodeMetadata(payload, result.Metadata, st);
@@ -113,6 +116,9 @@ internal static class SynxBinary
         compressed.CopyTo(output, 11);
         return output;
     }
+
+    /// <summary>Was the file compiled from a resolved document? Only for data <see cref="Decompile"/> accepted.</summary>
+    internal static bool IsResolved(ReadOnlySpan<byte> data) => (data[6] & FlagResolved) != 0;
 
     internal static SynxParseResult Decompile(ReadOnlySpan<byte> data)
     {
@@ -405,7 +411,7 @@ internal static class SynxBinary
 
     // ── Values ──
 
-    private static void EncodeValue(Writer w, SynxValue val, StringTable st)
+    private static void EncodeValue(Writer w, SynxValue val, StringTable st, bool inOrder)
     {
         switch (val)
         {
@@ -434,18 +440,18 @@ internal static class SynxBinary
             case SynxValue.Arr a:
                 w.Byte(TagArray);
                 w.Varint((ulong)a.Items.Count);
-                foreach (var item in a.Items) EncodeValue(w, item, st);
+                foreach (var item in a.Items) EncodeValue(w, item, st, inOrder);
                 break;
             case SynxValue.Obj o:
                 w.Byte(TagObject);
                 var keys = new string[o.Map.Count];
                 o.Map.Keys.CopyTo(keys, 0);
-                SynxSort.Keys(keys);
+                if (!inOrder) SynxSort.Keys(keys);
                 w.Varint((ulong)keys.Length);
                 foreach (var k in keys)
                 {
                     w.Varint(st[k]);
-                    EncodeValue(w, o.Map[k], st);
+                    EncodeValue(w, o.Map[k], st, inOrder);
                 }
                 break;
         }

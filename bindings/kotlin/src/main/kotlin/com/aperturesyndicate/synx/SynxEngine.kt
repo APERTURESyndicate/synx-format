@@ -8,7 +8,7 @@ import com.sun.jna.Pointer
 import java.nio.charset.StandardCharsets
 
 /**
- * Kotlin/JVM wrapper over **`synx-c`** — same engine as Rust **`synx-core` 3.6.x**
+ * Kotlin/JVM wrapper over **`synx-c`** — same engine as Rust **`synx-core`**
  * (`!active`, `!tool`, `.synxb`, canonical JSON). Uses **JNA** to load the native library.
  */
 public object SynxEngine {

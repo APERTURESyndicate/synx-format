@@ -33,7 +33,8 @@ crates/synx-core/.synx.lock
 crates/synx-core/libclang.dll
 
 # Tree-sitter (generated)
-tree-sitter-synx/src/
+tree-sitter-synx/src/*
+!tree-sitter-synx/src/scanner.c
 tree-sitter-synx/build/
 
 # Environment

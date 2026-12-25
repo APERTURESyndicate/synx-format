@@ -101,10 +101,17 @@ public final class SynxBinary {
         public static <T> Outcome<T> failure(String msg) { return new Outcome<>(false, null, msg); }
     }
 
+    /** Was the container written from a resolved tree? Only for bytes {@link #decompile} took. */
+    static boolean isResolved(byte[] data) { return (data[6] & FLAG_RESOLVED) != 0; }
+
     public static Outcome<byte[]> compile(SynxParseResult result, boolean resolved) {
         StringTable table = new StringTable();
         collectStrings(result.root, table);
-        boolean hasMeta = !resolved && result.metadata != null && !result.metadata.isEmpty();
+        // What is resolved after it is read back needs its `!include` lines and its order
+        // whether or not a key of its own has a marker: `{name:base}` was left as text.
+        boolean unresolved = !resolved && result.mode == SynxMode.ACTIVE;
+        boolean hasMeta = !resolved && result.metadata != null && !result.metadata.isEmpty()
+            || unresolved && !result.includes.isEmpty();
         if (hasMeta) {
             collectMetadataStrings(result.metadata, table);
             collectIncludeStrings(result.includes, table);
@@ -113,7 +120,7 @@ public final class SynxBinary {
 
         ByteArrayOutputStream payload = new ByteArrayOutputStream(1024);
         table.encode(payload);
-        encodeValue(result.root, table, payload);
+        encodeValue(result.root, table, payload, hasMeta || unresolved);
         if (hasMeta) {
             encodeMetadata(result.metadata, table, payload);
             encodeIncludes(result.includes, table, payload);
@@ -432,7 +439,7 @@ public final class SynxBinary {
         }
     }
 
-    private static void encodeValue(SynxValue v, StringTable t, ByteArrayOutputStream out) {
+    private static void encodeValue(SynxValue v, StringTable t, ByteArrayOutputStream out, boolean inOrder) {
         if (v instanceof SynxValue.Null) {
             out.write(TAG_NULL);
         } else if (v instanceof SynxValue.Bool b) {
@@ -452,14 +459,14 @@ public final class SynxBinary {
         } else if (v instanceof SynxValue.Arr a) {
             out.write(TAG_ARRAY);
             encodeVarint(out, a.values().size());
-            for (SynxValue item : a.values()) encodeValue(item, t, out);
+            for (SynxValue item : a.values()) encodeValue(item, t, out, inOrder);
         } else if (v instanceof SynxValue.Obj o) {
             out.write(TAG_OBJECT);
-            var entries = SynxStringify.sortedEntries(o.map());
+            var entries = inOrder ? o.map().entriesList() : SynxStringify.sortedEntries(o.map());
             encodeVarint(out, entries.size());
             for (var e : entries) {
                 encodeVarint(out, t.indexOf(e.getKey()));
-                encodeValue(e.getValue() == null ? SynxValue.ofNull() : e.getValue(), t, out);
+                encodeValue(e.getValue() == null ? SynxValue.ofNull() : e.getValue(), t, out, inOrder);
             }
         } else {
             out.write(TAG_NULL);

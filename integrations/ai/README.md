@@ -8,4 +8,4 @@
 | [`../artifacts/synx-visualizer/`](../artifacts/synx-visualizer/) | **SYNX-Visualizer** — React snippet for Claude Artifacts (indented SYNX tree). |
 | [`../mcp/synx-mcp`](../mcp/synx-mcp/) | MCP: `validate` / `parse` / `format` from an agent (Claude, etc.). |
 
-See [`synx-adapter/README.md`](synx-adapter/README.md). Long-context guide: [`../../docs/guides/long-context-synx.md`](../../docs/guides/long-context-synx.md).
+See [`synx-adapter/README.md`](synx-adapter/README.md).

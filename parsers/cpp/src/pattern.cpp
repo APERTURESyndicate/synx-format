@@ -970,6 +970,20 @@ private:
     std::vector<std::vector<uint32_t>> names_;
 };
 
+bool matches_only_empty(const Node& n) {
+    switch (n.kind) {
+        case Node::Char: return false;
+        case Node::Concat:
+        case Node::Alt:
+            for (const auto& i : n.items) {
+                if (!matches_only_empty(i)) return false;
+            }
+            return true;
+        case Node::Repeat: return (!n.unbounded && n.max == 0) || matches_only_empty(n.items.front());
+        default: return true;
+    }
+}
+
 bool starts_anchored(const Node& n) {
     switch (n.kind) {
         case Node::Assert: return n.assert_kind == kStartText;
@@ -1043,8 +1057,20 @@ struct PatternBuilder {
             }
             case Node::Repeat: {
                 const Node& inner = n.items.front();
-                for (uint32_t k = 0; k < n.min; ++k) node(inner);
-                if (n.unbounded) {
+                uint32_t min = n.min;
+                uint32_t max = n.max;
+                bool unbounded = n.unbounded;
+                // spec: what can only match the empty string is repeated at most
+                // once, as the crate rewrites it — `(?:){4000000000}` is one empty
+                // match, and `^(?:^){4000000000}a` compiles there and is checked.
+                if (matches_only_empty(inner)) {
+                    min = min > 1 ? 1 : min;
+                    max = !unbounded && max == 0 ? 0 : 1;
+                    unbounded = false;
+                }
+                // safety: a refused program is not grown.
+                for (uint32_t k = 0; k < min && !t_refused; ++k) node(inner);
+                if (unbounded) {
                     const uint32_t split = emit(kSplit);
                     out.prog_[split].a = here();
                     node(inner);
@@ -1052,7 +1078,7 @@ struct PatternBuilder {
                     out.prog_[split].b = here();
                 } else {
                     std::vector<uint32_t> exits;
-                    for (uint32_t k = n.min; k < n.max; ++k) {
+                    for (uint32_t k = min; k < max && !t_refused; ++k) {
                         const uint32_t split = emit(kSplit);
                         out.prog_[split].a = here();
                         exits.push_back(split);
@@ -1077,7 +1103,7 @@ std::unique_ptr<Pattern> Pattern::compile(std::string_view source) {
     Node root = Parser(std::move(cps)).parse();
     if (t_refused) return nullptr;
     auto p = std::unique_ptr<Pattern>(new Pattern());
-    PatternBuilder b{*p};
+    PatternBuilder b{*p, {}};
     b.node(root);
     b.emit(kMatch);
     if (t_refused) return nullptr;

@@ -580,6 +580,41 @@ export function parseConstraints(raw: string): SynxConstraints {
  */
 const META = new WeakMap<object, SynxMetaMap>();
 
+/**
+ * Whether a marker of a chain is `:secret` — `names_secret` in synx-core.
+ *
+ * safety: a chain runs to the first space, so in `key:secret[required] v` it
+ * is `secret[required]`, a marker nothing knows, and the value was printed.
+ */
+export function namesSecret(marker: string): boolean {
+  if (!marker.startsWith('secret')) return false;
+  const next = marker.charCodeAt(6);
+  return marker.length === 6 || next === 91 /* [ */ || next === 40 /* ( */;
+}
+
+/**
+ * The declarations of `- ` items that are a text and no object, by list and
+ * position: `- token:secret hunter2` asks for the text to be hidden and there
+ * is no object to carry that.
+ */
+const ITEM_META = new WeakMap<SynxArray, Map<number, SynxMetaMap>>();
+
+export function itemMetaOf(list: SynxArray): ReadonlyMap<number, SynxMetaMap> | undefined {
+  return ITEM_META.get(list);
+}
+
+export function setItemMeta(list: SynxArray, index: number, map: SynxMetaMap): void {
+  let records = ITEM_META.get(list);
+  if (records === undefined) ITEM_META.set(list, records = new Map());
+  records.set(index, map);
+}
+
+/** A copy of a list asks for the same items to be hidden. */
+export function copyItemMeta(from: SynxArray, to: SynxArray): void {
+  const records = ITEM_META.get(from);
+  if (records !== undefined) ITEM_META.set(to, records);
+}
+
 /** The declarations of an object's keys, or `undefined` when it has none. */
 export function metaMapOf(obj: object): SynxMetaMap | undefined {
   return META.get(obj);
@@ -681,6 +716,33 @@ function saveMeta(
     typeHint,
     bits: 0,
   });
+}
+
+/**
+ * The declaration in `text[a, e)`, a list item that is a text with nothing
+ * nested in it, when it asks for the text to be hidden — `secret_item` in
+ * synx-core.
+ *
+ * spec: such an item is a text and no key (§8.5), so its markers do nothing;
+ * `:secret` in it is still a request not to print what follows. A text in
+ * quotes is one whatever it says, unless the first quote is closed where the
+ * markers begin (`'token':secret 'hunter2'`); a name alone has nothing to hide.
+ */
+export function secretItem(text: string, a: number, e: number): SynxMetaMap | null {
+  const item = text.substring(a, e);
+  if (item.indexOf(':secret') === -1) return null;
+  const quote = item.charCodeAt(0);
+  if ((quote === 34 || quote === 39) && item.length > 1 && item.charCodeAt(item.length - 1) === quote) {
+    const close = item.indexOf(item[0], 1);
+    const after = item.charCodeAt(close + 1);
+    if (after !== 58 /* : */ && after !== 40 /* ( */ && after !== 91 /* [ */) return null;
+  }
+  if (!scanDeclaration(item, 0, item.length) || !dMarkers.some(namesSecret)) return null;
+  if (kValueStart >= dValueStop && dMarkerArgs.length === 0 && !dMarkers.includes('default')) return null;
+  const holder = {};
+  saveMeta([null], 0, holder, item.substring(0, kKeyEnd), dMarkers, dMarkerArgs,
+    kConstraints !== undefined ? parseConstraints(kConstraints) : undefined, kTypeHint);
+  return META.get(holder)!;
 }
 
 /** A declarations map the parser made, numbered in the order it made them. */
@@ -969,7 +1031,9 @@ function scanDeclaration(text: string, a: number, e: number): boolean {
   let markers = NO_MARKERS;
   let args = NO_MARKERS;
   // Parse markers chain (with segment cap)
-  if (kMarkers) {
+  // spec: a key that ends with `:` declares an empty marker chain, as in
+  // synx-core, so it replaces what an earlier line declared for that key.
+  if (kMarkers !== undefined) {
     markers = kMarkers.split(':');
     if (markers.length > MAX_MARKER_CHAIN_SEGMENTS) markers.length = MAX_MARKER_CHAIN_SEGMENTS;
   }
@@ -1329,6 +1393,8 @@ export function parseData(text: string, options?: ParseDataOptions): SynxParseRe
   const listKey: string[] = [];
   // The list itself, or `null` once its key holds something else.
   const listArr: (SynxArray | null)[] = [];
+  // Whether the list's key is under `:secret`.
+  const listSecret: boolean[] = [];
   let lists = 0;
   let inBlockComment = false;
   // Indent of a rejected key whose block is being dropped; -1 when none.
@@ -1564,10 +1630,18 @@ export function parseData(text: string, options?: ParseDataOptions): SynxParseRe
           if (declared) {
             saveMeta(stackMeta, sp, itemObj, head, dMarkers, dMarkerArgs, kConstraints !== undefined ? parseConstraints(kConstraints) : undefined, kTypeHint);
           }
+        } else if (declared) {
+          // safety: past the depth cap the item gets no frame; what it
+          // declares on its own line — `:secret` — still holds.
+          saveMeta([null], 0, itemObj, head, dMarkers, dMarkerArgs, kConstraints !== undefined ? parseConstraints(kConstraints) : undefined, kTypeHint);
         }
         continue;
       }
 
+      if (active) {
+        const hidden = secretItem(text, itemStart, itemEnd);
+        if (hidden !== null) setItemMeta(arr, arr.length, hidden);
+      }
       arr.push(castRange(text, itemStart, itemEnd));
       continue;
     }
@@ -1646,9 +1720,20 @@ export function parseData(text: string, options?: ParseDataOptions): SynxParseRe
     const parent = stackObj[sp];
     if (rootLineSink !== null && sp === 0 && !rootLineSink.has(key)) rootLineSink.set(key, lineNo - 1);
 
+    // spec: a list holds its `- ` lines; a key line under its key goes to the
+    // object the list is in.
+    // safety: under `keys:secret:geo` / `  US abc` that printed what the marker
+    // was written over. The key goes where it always did and takes the
+    // `:secret` with it — first, where no marker reads it as an argument.
+    let underSecret = false;
+    for (let i = 0; i < lists; i++) {
+      if (listSecret[i] && listParent[i] === parent && listIndent[i] < indent) underSecret = true;
+    }
+    const chain = underSecret && !markers.some(namesSecret) ? ['secret', ...markers] : markers;
     // spec: empty `()` and `[]` are declarations too, as in synx-core — a key
     // declared again with them drops the markers of its first declaration.
-    const declared = active && (markers !== NO_MARKERS || constraints !== undefined || typeHint !== undefined);
+    const declared = underSecret
+      || (active && (markers !== NO_MARKERS || constraints !== undefined || typeHint !== undefined));
     // The frame of `parent`: a group opened by this line takes the next one.
     const declaredAt = sp;
     // Only an object with an index key (`10`, `2`) needs its order kept.
@@ -1677,6 +1762,7 @@ export function parseData(text: string, options?: ParseDataOptions): SynxParseRe
         listParent[lists] = parent;
         listKey[lists] = key;
         listArr[lists] = list;
+        listSecret[lists] = active && markers !== NO_MARKERS && markers.some(namesSecret);
         lists++;
       } else {
         const group: SynxObject = {};
@@ -1727,7 +1813,7 @@ export function parseData(text: string, options?: ParseDataOptions): SynxParseRe
     } else if (anyIntegralFloat) {
       noteIntegralFloat(parent, key, false);
     }
-    if (declared) saveMeta(stackMeta, declaredAt, parent, key, markers, markerArgs, constraints, typeHint);
+    if (declared) saveMeta(stackMeta, declaredAt, parent, key, chain, markerArgs, constraints, typeHint);
   }
 
   // Flush a block still open at end of input (no dedent line closed it).

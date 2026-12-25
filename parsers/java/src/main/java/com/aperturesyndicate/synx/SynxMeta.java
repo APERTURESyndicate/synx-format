@@ -27,6 +27,31 @@ public final class SynxMeta {
         return -1;
     }
 
+    /** Does the key ask for its value to be hidden? */
+    boolean isSecret() {
+        for (var m : markers) if (namesSecret(m)) return true;
+        return false;
+    }
+
+    /** {@code :secret} and nothing else, a misplaced {@code […]} aside: the chain gives the key no value. */
+    boolean isOnlySecret() {
+        if (markers.isEmpty()) return false;
+        String first = markers.get(0);
+        // The segments after `secret[enum` are pieces of the brackets.
+        return namesSecret(first) && (markers.size() == 1 || !first.equals("secret"));
+    }
+
+    /**
+     * Is a marker of a chain {@code :secret}?
+     *
+     * <p>safety: a chain runs to the first space, so in {@code key:secret[required] v} the marker
+     * is {@code secret[required]}; nothing knew it, and the value was printed.
+     */
+    static boolean namesSecret(String marker) {
+        if (!marker.startsWith("secret")) return false;
+        return marker.length() == 6 || marker.charAt(6) == '[' || marker.charAt(6) == '(';
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;

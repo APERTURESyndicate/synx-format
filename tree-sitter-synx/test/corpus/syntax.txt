@@ -1,0 +1,83 @@
+==================
+Markers
+==================
+port:env:default:8080 PORT
+size:clamp:0:100 7
+items:random
+  - a
+  - b
+v:version:>=:1.0 2.0
+
+---
+
+(document
+  (pair (key (key_name) (marker) (marker) (marker)) (value))
+  (pair (key (key_name) (marker) (marker) (marker)) (value))
+  (pair (key (key_name) (marker)))
+  (list_item (value))
+  (list_item (value))
+  (pair (key (key_name) (marker) (marker) (marker)) (value)))
+
+==================
+Constraints and type casts
+==================
+name[min:1, max:30, required] Wario
+code[pattern:^[A-Z]{2}$] AB
+id(int) 007
+r(random:int)
+open[min:1
+both(string)[readonly]:secret x
+glued(int)5
+
+---
+
+(document
+  (pair (key (key_name) (constraints)) (value))
+  (pair (key (key_name) (constraints)) (value))
+  (pair (key (key_name) (type_cast)) (value))
+  (pair (key (key_name) (type_cast)))
+  (pair (key (key_name) (constraints)))
+  (pair (key (key_name) (type_cast) (constraints) (marker)) (value))
+  (pair (key (key_name) (type_cast)) (value)))
+
+==================
+Directives and comments
+==================
+#!mode:active
+!active
+!include ./db.synx db
+  !use @scope/name as n
+# hash
+  // slashes
+key	tabbed
+
+---
+
+(document
+  (shebang_mode)
+  (directive)
+  (directive)
+  (directive)
+  (comment)
+  (comment)
+  (pair (key (key_name)) (value)))
+
+==================
+Lines the engine skips
+==================
+- 
+-x
+/y 1
+[z] 2
+(w) 3
+: v
+
+---
+
+(document
+  (list_item)
+  (ignored_line)
+  (ignored_line)
+  (ignored_line)
+  (ignored_line)
+  (ignored_line))

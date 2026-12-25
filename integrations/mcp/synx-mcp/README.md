@@ -21,7 +21,7 @@ node src/index.js
 
 ## Claude Desktop
 
-See [`docs/claude.md`](../../../docs/claude.md).
+See [`docs/anthropic/claude.md`](https://github.com/APERTURESyndicate/synx-format/blob/main/docs/anthropic/claude.md).
 
 ## Sandbox (filesystem tools)
 
@@ -34,7 +34,8 @@ See [`docs/claude.md`](../../../docs/claude.md).
 
 - Containment is judged on the **real** path: a symlink or junction inside a root that leads out of it is refused, for reads and for writes.
 - Credential files (`.env`, `.env.*` except `.env.example`, `*.pem`, `*.key`, `*.p8`, `id_rsa`, `.npmrc`, …) and `.git` / `.ssh` / `.aws` / `.gnupg` directories are refused. Set `SYNX_MCP_ALLOW_SECRET_FILES=1` to allow them.
-- `synx_read_path` returns the value of a literal `:secret` key as `[SECRET]` (`db_password:secret hunter2` → `db_password:secret [SECRET]`); `key:secret:env NAME` is left as written. `synx_write_path` refuses text that would put the mask over the real value — change other lines with `synx_apply_patch`.
+- `synx_read_path` shows `[SECRET]` in place of what is written under a `:secret` key: its value, a block body, and everything in a group or list below it (`db_password:secret hunter2` → `db_password:secret [SECRET]`). Only `:env`, `:ref`, `:alias`, `:include`, `:import`, `:watch` and `:inherit` leave their value visible, because it is a name or a path; a literal `:default:`, `:fallback:` or `:replace:` argument is hidden. In a file with `- ` lists, a key name declared secret anywhere is hidden everywhere.
+- `synx_apply_patch` matches `find` against that masked text and refuses an edit that would show a masked value. `synx_write_path` refuses text that would put the mask over the real value.
 
 Max file size: **10 MB** per read/write.
 

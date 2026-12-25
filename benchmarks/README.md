@@ -4,6 +4,8 @@
 
 Performance comparison: **JSON · YAML · XML · SYNX** across Rust, Node.js, and Python.
 
+The tables below were measured on 3.6 (April 2026). Later releases are considerably faster — see the speed tables for 3.8.0 and 3.8.1 in [CHANGELOG.md](../CHANGELOG.md), and re-run locally.
+
 All tests parse the same application config — ~110 keys, nested objects, arrays,
 booleans, numbers, and strings. **XML** is generated in-memory from the same `config.json` tree (generic element nesting + `item` list elements) so byte sizes stay comparable to other columns.
 

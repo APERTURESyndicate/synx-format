@@ -14,7 +14,8 @@ add_executable(synx_tests
     test_multiline.cpp
     test_constraints.cpp
     test_conformance.cpp
-    test_380.cpp)
+    test_380.cpp
+    test_382.cpp)
 
 target_link_libraries(synx_tests PRIVATE synx)
 target_include_directories(synx_tests PRIVATE

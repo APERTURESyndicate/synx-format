@@ -42,7 +42,10 @@ private struct MK: OptionSet {
     init(rawValue: UInt32) { self.rawValue = rawValue }
     init(_ markers: [String]) {
         var bits = MK()
-        for m in markers { if let b = MK.names[m] { bits.insert(b) } }
+        for m in markers {
+            if SynxMeta.namesSecret(m) { bits.insert(.secret) }
+            if let b = MK.names[m] { bits.insert(b) }
+        }
         self = bits
     }
 }
@@ -59,10 +62,14 @@ extension Resolver {
     }
 
     /// `depth`: how many levels below the root `map` sits.
-    func applyMarkers(_ map: MObject, _ index: Int, _ meta: SynxMeta, _ path: String, _ depth: Int) {
+    func applyMarkers(_ map: MObject, _ index: Int, _ meta: SynxMeta, _ path: String, _ depth: Int, _ inSecret: Bool) {
         let markers = meta.markers
         let mb = MK(markers)
-        let secret = mb.contains(.secret)
+        // `own`: the key asks for its value to be masked. `secret`: no error may
+        // quote it — asked of the key's own chain alone, a key inside a `:secret`
+        // group quoted its value.
+        let own = mb.contains(.secret)
+        let secret = inSecret || own
         let key = map.keys[index]
         func cur() -> MValue { map.values[index] }
         func set(_ v: MValue) { map.values[index] = v }
@@ -78,7 +85,9 @@ extension Resolver {
             }
             let target = cur().text
             if !Spam.allow(key + "::" + target, maxCalls, windowSec) {
-                set(.string("SPAM_ERR: '\(target)' exceeded \(maxCalls) calls per \(windowSec)s"))
+                // safety: under `:secret` the target is the secret, and the error
+                // stays in the clear.
+                set(.string("SPAM_ERR: '\(secret ? "[SECRET]" : target)' exceeded \(maxCalls) calls per \(windowSec)s"))
                 return
             }
             if let resolved = deepGet(rootValue, target) ?? map.get(target) { set(budgetedCopy(resolved, depth)) }
@@ -95,10 +104,13 @@ extension Resolver {
                 // A root key the pre-pass already resolved for the same path.
                 if path.isEmpty, let pre = preresolved[key]?.array, pre.items.count == 2,
                    pre.items[0].string == file {
-                    set(placedDocument(pre.items[1].deepCopy(), depth, secret: secret))
+                    set(placedDocument(pre.items[1].deepCopy(), depth, secret: own))
                     return
                 }
-                switch Files.jail(options.basePath ?? ".", file) {
+                // safety: under `:secret` a path is most often one by mistake
+                // (`password:secret:include hunter2`): no error quotes it.
+                let shown = secret ? "[SECRET]" : file
+                switch Files.jail(options.basePath ?? ".", file, shown: shown) {
                 case .err(let e):
                     set(.string("INCLUDE_ERR: \(e)"))
                     return
@@ -107,15 +119,15 @@ extension Resolver {
                         set(.string("INCLUDE_ERR: \(e)"))
                         return
                     }
-                    switch Files.include(path, file, options) {
-                    case .ok(let included): set(placedDocument(included, depth, secret: secret))
+                    switch Files.include(path, shown, options, inSecret: secret) {
+                    case .ok(let included): set(placedDocument(included, depth, secret: own))
                     case .err(let e): set(.string("INCLUDE_ERR: \(e)"))
                     }
                 }
             }
             // safety: the chain ends here, so `:secret` is applied here — a value
             // that was not a path (`k:secret:include 5`) stayed in the clear.
-            if secret { set(maskSecretValue(cur())) }
+            if own { set(maskSecretValue(cur())) }
             return
         }
 
@@ -125,11 +137,14 @@ extension Resolver {
             let forceString = wantsString(meta)
             let di = markers.firstIndex(of: "default")
             if let v = envVal, !v.isEmpty {
-                set(externalValue(v, asString: forceString, secret: secret))
+                // safety: a copy like any other. 100 000 keys that read one
+                // variable of 8 KB made 780 MB out of a document of 1.2 MB.
+                set(state.charge(v.utf8.count) ? externalValue(v, asString: forceString, secret: own)
+                    : .string(ResolveState.limitErr))
             } else if let d = di, markers.count > d + 1 {
                 // Every part after `default`, rejoined with ':' (IPs, compound values).
                 let fallback = markers[(d + 1)...].joined(separator: ":")
-                set(externalValue(fallback, asString: forceString, secret: secret))
+                set(externalValue(fallback, asString: forceString, secret: own))
             } else {
                 set(.null)
             }
@@ -157,7 +172,7 @@ extension Resolver {
                 let first = expr.unicodeScalars.first ?? " "
                 if "+-*/%".unicodeScalars.contains(first) {
                     let r = SynxCalc.evaluate(RustNumber.formatNumber(n) + " " + expr)
-                    set(r.ok ? numberValue(r.value) : .string("CALC_ERR: " + r.error))
+                    set(r.ok ? numberValue(r.value) : calcError(r.error, secret))
                 } else {
                     set(resolved)
                 }
@@ -224,7 +239,7 @@ extension Resolver {
                 if out.count > Calc.maxResolvedLen { set(tooLong); return }
             }
             let res = SynxCalc.evaluate(String(decoding: out, as: UTF8.self))
-            set(res.ok ? numberValue(res.value) : .string("CALC_ERR: " + res.error))
+            set(res.ok ? numberValue(res.value) : calcError(res.error, secret))
         }
 
         // ── :alias ──
@@ -282,28 +297,14 @@ extension Resolver {
 
         // ── :split[:SEP] ──
         if mb.contains(.split), let s = cur().string {
-            let sep = after(markers, "split").map(Resolver.delimiter) ?? ","
-            var items: [MValue] = []
-            let parts: [String]
-            if sep.isEmpty {
-                // Rust `str::split("")` yields every character.
-                parts = s.unicodeScalars.map { String($0) }
-            } else {
-                var ps: [String] = []
-                let h = Array(s.utf8), sp = Array(sep.utf8)
-                var pos = 0
-                while let hit = findBytes(h, sp, from: pos) {
-                    ps.append(String(decoding: h[pos..<hit], as: UTF8.self))
-                    pos = hit + sp.count
-                }
-                ps.append(String(decoding: h[pos...], as: UTF8.self))
-                parts = ps
-            }
-            for p in parts {
-                let t = p.rustTrimmed
-                if !t.isEmpty { items.append(castPrimitive(t)) }
-            }
-            set(.array(MArray(items)))
+            let items = Resolver.splitParts(s, Resolver.splitSeparator(markers)).map(castPrimitive)
+            // safety: a text that was copied here is charged by its length, and
+            // each byte of `x,x,x` becomes a value many times its size:
+            // `k:ref:split big` on 10 000 lines took 2 GB. A text that stands
+            // in the document is not charged, as nothing repeats it.
+            let copied = mb.contains(.env) || mb.contains(.ref) || mb.contains(.alias) || mb.contains(.spam)
+            set(copied && !state.charge(items.count * ResolveState.valueCost)
+                ? .string(ResolveState.limitErr) : .array(MArray(items)))
         }
 
         // ── :join[:SEP] ──
@@ -330,7 +331,7 @@ extension Resolver {
             }
             if empty, let d = markers.firstIndex(of: "default"), markers.count > d + 1 {
                 let fallback = markers[(d + 1)...].joined(separator: ":")
-                set(externalValue(fallback, asString: wantsString(meta), secret: secret))
+                set(externalValue(fallback, asString: wantsString(meta), secret: own))
             }
         }
 
@@ -470,7 +471,8 @@ extension Resolver {
             let genType = after(markers, "once") ?? "uuid"
             let lock = options.basePath.map { URL(fileURLWithPath: $0).appendingPathComponent(".synx.lock") }
                 ?? URL(fileURLWithPath: ".synx.lock")
-            if let locked = Once.read(lock, key) {
+            let usable = state.mayUse(lock)
+            if let locked = usable ? Once.read(lock, key) : state.unsaved[lock.path]?[key] {
                 set(.string(locked))
             } else {
                 let generated: String
@@ -479,7 +481,11 @@ extension Resolver {
                 case "random": generated = String(SynxRng.randomIndex(Int(UInt32.max)))
                 default: generated = SynxRng.uuid()
                 }
-                Once.write(lock, key, generated)
+                if usable && state.mayUse(lock) {
+                    Once.write(lock, key, generated)
+                } else {
+                    state.unsaved[lock.path, default: [:]][key] = generated
+                }
                 set(.string(generated))
             }
         }
@@ -496,7 +502,8 @@ extension Resolver {
                 set(.string("WATCH_ERR: max include depth (\(maxDepth)) exceeded"))
                 return
             }
-            switch Files.jail(options.basePath ?? ".", file) {
+            let shown = secret ? "[SECRET]" : file
+            switch Files.jail(options.basePath ?? ".", file, shown: shown) {
             case .err(let e):
                 set(.string("WATCH_ERR: \(e)"))
                 return
@@ -506,7 +513,7 @@ extension Resolver {
                     return
                 }
                 let keyPath = after(markers, "watch")
-                switch Files.readBudgeted(p, ctx: file, state) {
+                switch Files.readBudgeted(p, ctx: shown, state) {
                 case .ok(let content):
                     if let kp = keyPath {
                         set(Resolver.extract(content, kp, ext: p.pathExtension).map { placedDocument($0, depth, secret: false) } ?? .null)
@@ -524,7 +531,7 @@ extension Resolver {
         // is what gets masked. It used to sit after `:alias`: `t:secret:once` came
         // out as plain text and `:secret:format` formatted the mask. `:prompt`
         // and custom markers below still see only the mask.
-        if secret { set(maskSecretValue(cur())) }
+        if own { set(maskSecretValue(cur())) }
 
         // ── :prompt[:LABEL] — the subtree as SYNX in a labelled code fence ──
         if mb.contains(.prompt) {
@@ -537,19 +544,54 @@ extension Resolver {
         if !options.markerFns.isEmpty {
             for (i, m) in markers.enumerated() where !SynxMarkers.isBuiltin(m) {
                 guard let fn = options.markerFns[m] else { continue }
-                set(MValue(fn(key, Array(markers[(i + 1)...]), cur().toValue())))
+                var args = Array(markers[(i + 1)...])
+                var given = cur()
+                if secret {
+                    // safety: a custom marker sees the mask, not the secret — not
+                    // the default it falls back to, and not a key of a `:secret`
+                    // group, masked only with the group.
+                    given = maskSecretValue(given.deepCopy())
+                    if let d = args.firstIndex(of: "default") {
+                        for j in (d + 1)..<args.count { args[j] = "[SECRET]" }
+                    }
+                }
+                set(MValue(fn(key, args, given.toValue())))
                 break
             }
         }
 
         // ── constraints, always last ──
-        if let c = meta.constraints, let err = Constraints.violation(key, cur(), c) {
+        if let c = meta.constraints, let err = Constraints.violation(key, cur(), c, inSecret: inSecret) {
             SynxEngine.report(options, err)
             set(.string(err))
         }
     }
 
     // MARK: - helpers
+
+    /// What `:split` in this chain cuts at.
+    static func splitSeparator(_ markers: [String]) -> String {
+        guard let i = markers.firstIndex(of: "split"), i + 1 < markers.count else { return "," }
+        return delimiter(markers[i + 1])
+    }
+
+    /// The items `:split` makes of a text.
+    static func splitParts(_ s: String, _ sep: String) -> [String] {
+        var parts: [String] = []
+        if sep.isEmpty {
+            // Rust `str::split("")` yields every character.
+            parts = s.unicodeScalars.map { String($0) }
+        } else {
+            let h = Array(s.utf8), sp = Array(sep.utf8)
+            var pos = 0
+            while let hit = findBytes(h, sp, from: pos) {
+                parts.append(String(decoding: h[pos..<hit], as: UTF8.self))
+                pos = hit + sp.count
+            }
+            parts.append(String(decoding: h[pos...], as: UTF8.self))
+        }
+        return parts.map(\.rustTrimmed).filter { !$0.isEmpty }
+    }
 
     static func delimiter(_ k: String) -> String {
         switch k {
@@ -787,6 +829,15 @@ func castPrimitive(_ s: String) -> MValue {
         if let f = RustNumber.parseF64(u), f.isFinite { return .float(f) }
         return .string(s)
     }
+}
+
+/// The error `:calc` leaves. What it quotes is a piece of the expression, which
+/// under `:secret` is the value: `pin:secret:env:calc PIN` printed the PIN.
+func calcError(_ e: String, _ secret: Bool) -> MValue {
+    if secret, let open = e.firstIndex(of: "'"), let close = e.lastIndex(of: "'"), open < close {
+        return .string("CALC_ERR: " + e[...open] + "[SECRET]" + e[close...])
+    }
+    return .string("CALC_ERR: " + e)
 }
 
 /// Text from outside the document as a value. Under `:secret` a cast that gave

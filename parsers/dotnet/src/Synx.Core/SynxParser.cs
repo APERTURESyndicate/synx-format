@@ -15,6 +15,12 @@ internal static class SynxParserCore
     private const int MaxIncludeDirectives = 4096;
     private const int MaxConstraintEnumParts = 4096;
     private const int MaxMarkerChainSegments = 512;
+    /// <summary>
+    /// Most bytes of the paths declarations are filed under.
+    /// safety: every object with declarations keeps its whole path, so one 1 MiB key above a
+    /// thousand marked groups asked for a gigabyte.
+    /// </summary>
+    private const long MaxMetadataPathBytes = 4L * MaxSynxInputBytes;
 
     /// <summary>
     /// Drop a leading U+FEFF (SYNX §2.1) and cut the text to 16 MiB of UTF-8 without
@@ -73,6 +79,7 @@ internal static class SynxParserCore
         var root = new Dictionary<string, SynxValue>(StringComparer.Ordinal);
         var stack = new List<Frame>(16) { new(-1, FrameKind.Root, "", 0, 0, root) { Path = "" } };
         var metadata = new Dictionary<string, Dictionary<string, SynxMeta>>(StringComparer.Ordinal);
+        var metaBook = new MetaBook();
         var includes = new List<SynxIncludeDirective>();
         var uses = new List<SynxUseDirective>();
         var mode = SynxMode.Static;
@@ -341,18 +348,34 @@ internal static class SynxParserCore
                             // the variable's name.
                             if (headMeta != null)
                             {
-                                var itemPath = PathOf(stack, stack.Count - 1);
-                                if (!metadata.TryGetValue(itemPath, out var itemMeta))
+                                if (!metaBook.HasRoom(metadata, stack, stack.Count - 1))
                                 {
-                                    itemMeta = new Dictionary<string, SynxMeta>(StringComparer.Ordinal);
-                                    metadata[itemPath] = itemMeta;
+                                    // Over the budget: the item goes with its declarations,
+                                    // not without them.
+                                    stack.RemoveAt(stack.Count - 1);
+                                    items.Items.RemoveAt(itemIdx);
+                                    truncated = true;
+                                    break;
                                 }
-                                itemMeta[headKey!] = headMeta;
+                                metaBook.Declare(metadata, stack, stack.Count - 1, headKey!, headMeta);
                             }
                         }
                     }
                     else
                     {
+                        if (mode == SynxMode.Active && SecretItem(valStr) is var (secretKey, secretMeta))
+                        {
+                            // Filed under the item's path; the frame lives only for that.
+                            stack.Add(new Frame(indent, FrameKind.ListItem, lst.Key, items.Items.Count, lst.StackIdx, root));
+                            if (!metaBook.HasRoom(metadata, stack, stack.Count - 1))
+                            {
+                                stack.RemoveAt(stack.Count - 1);
+                                truncated = true;
+                                break;
+                            }
+                            metaBook.Declare(metadata, stack, stack.Count - 1, secretKey, secretMeta);
+                            stack.RemoveAt(stack.Count - 1);
+                        }
                         items.Items.Add(Cast(valStr));
                     }
                     continue;
@@ -391,6 +414,24 @@ internal static class SynxParserCore
             var parentIdx = stack.Count - 1;
             var parentMap = stack[parentIdx].Map;
 
+            // spec: a list holds its `- ` lines; a key line under its key goes to the object
+            // the list is in.
+            // safety: under `keys:secret:geo` / `  US abc` that printed what the marker was
+            // written over. The key goes where it always did and takes the `:secret` with it.
+            var underSecret = false;
+            if (mode == SynxMode.Active)
+                foreach (var l in lists)
+                    underSecret |= l.Secret && l.Indent < indent && l.StackIdx == parentIdx;
+            var declares = underSecret || mode == SynxMode.Active
+                && (parsed.Markers.Count > 0 || parsed.Constraints != null || parsed.TypeHint != null);
+            // The budget is asked before the line changes anything, so a document cut here
+            // ends on a whole line.
+            if (declares && !metaBook.HasRoom(metadata, stack, parentIdx))
+            {
+                truncated = true;
+                break;
+            }
+
             if (mode == SynxMode.Active && metadata.Count > 0
                 && parentMap.TryGetValue(parsed.Key, out var replaced) && replaced is SynxValue.Obj or SynxValue.Arr)
             {
@@ -412,21 +453,18 @@ internal static class SynxParserCore
                     foreach (var p in drop) metadata.Remove(p);
             }
 
-            if (mode == SynxMode.Active && (parsed.Markers.Count > 0 || parsed.Constraints != null || parsed.TypeHint != null))
+            if (declares)
             {
-                var path = PathOf(stack, parentIdx);
-                if (!metadata.TryGetValue(path, out var mm))
-                {
-                    mm = new Dictionary<string, SynxMeta>(StringComparer.Ordinal);
-                    metadata[path] = mm;
-                }
-                mm[parsed.Key] = new SynxMeta
+                var declared = new SynxMeta
                 {
                     Markers = ReferenceEquals(parsed.Markers, s_noMarkers) ? [] : parsed.Markers,
                     Args = ReferenceEquals(parsed.MarkerArgs, s_noMarkers) ? [] : parsed.MarkerArgs,
                     TypeHint = parsed.TypeHint,
                     Constraints = parsed.Constraints,
                 };
+                // First, where no marker takes it for an argument.
+                if (underSecret && !declared.IsSecret) declared.Markers = ["secret", .. declared.Markers];
+                metaBook.Declare(metadata, stack, parentIdx, parsed.Key, declared);
             }
 
             // `|` (3.6) trims each continuation line; `|+` (3.7) keeps the indent relative
@@ -454,14 +492,14 @@ internal static class SynxParserCore
             {
                 // Insert an empty array now so the key exists even if the list stays empty.
                 parentMap[parsed.Key] = new SynxValue.Arr([]);
-                lists.Add(new ListState { Indent = indent, Key = parsed.Key, StackIdx = parentIdx });
+                lists.Add(new ListState { Indent = indent, Key = parsed.Key, StackIdx = parentIdx, Secret = HasSecret(parsed.Markers) });
             }
             else if (parsed.Value.Length == 0)
             {
                 if (NextContentLine(text, pos) is var (ps, pe) && ps >= 0 && TrimWs(text.AsSpan(ps, pe - ps)).StartsWith("- "))
                 {
                     parentMap[parsed.Key] = new SynxValue.Arr([]);
-                    lists.Add(new ListState { Indent = indent, Key = parsed.Key, StackIdx = parentIdx });
+                    lists.Add(new ListState { Indent = indent, Key = parsed.Key, StackIdx = parentIdx, Secret = HasSecret(parsed.Markers) });
                     continue;
                 }
 
@@ -495,6 +533,34 @@ internal static class SynxParserCore
             Uses = uses,
             Truncated = truncated,
         };
+    }
+
+    /// <summary>
+    /// The declaration of a list item that is a text, <c>- token:secret hunter2</c> with
+    /// nothing nested in it, when it asks for the text to be hidden.
+    /// spec: such an item is a text and no key (§8.5), so its markers do nothing.
+    /// safety: <c>:secret</c> in it is still a request not to print what follows. A text in
+    /// quotes is one whatever it says; a name alone (<c>- admin:secret</c>) has nothing to hide.
+    /// </summary>
+    internal static (string Key, SynxMeta Meta)? SecretItem(ReadOnlySpan<char> text)
+    {
+        if (text.IndexOf(":secret", StringComparison.Ordinal) < 0) return null;
+        if (text.Length >= 2 && text[0] is '"' or '\'' && text[^1] == text[0])
+        {
+            // `'token':secret 'hunter2'`: the first quote closes where the markers begin.
+            var close = text[1..].IndexOf(text[0]);
+            if (close < 0 || close + 2 >= text.Length || text[close + 2] is not (':' or '(' or '[')) return null;
+        }
+        if (!ParseLine(text, out var line)) return null;
+        var holds = line.Value.Length > 0 || line.MarkerArgs.Count > 0 || line.Markers.Contains("default");
+        var meta = new SynxMeta
+        {
+            Markers = [.. line.Markers],
+            Args = [.. line.MarkerArgs],
+            TypeHint = line.TypeHint,
+            Constraints = line.Constraints,
+        };
+        return holds && meta.IsSecret ? (line.Key, meta) : null;
     }
 
     private static void Insert(List<Frame> stack, int idx, string key, SynxValue value)
@@ -636,6 +702,39 @@ internal static class SynxParserCore
         public readonly int Parent = parent;
         public readonly Dictionary<string, SynxValue> Map = map;
         public string? Path;
+        /// <summary>The declarations filed under <see cref="Path"/>, once there are any.</summary>
+        public Dictionary<string, SynxMeta>? Level;
+    }
+
+    /// <summary>Counts the bytes of the metadata paths ever filed (<see cref="MaxMetadataPathBytes"/>).</summary>
+    private sealed class MetaBook
+    {
+        /// <summary>A path dropped with its subtree and declared again is not paid for twice.</summary>
+        private readonly HashSet<string> _filed = new(StringComparer.Ordinal);
+        private long _bytes;
+
+        /// <summary>Does a declaration at the path of frame <paramref name="idx"/> still fit?</summary>
+        public bool HasRoom(Dictionary<string, Dictionary<string, SynxMeta>> metadata, List<Frame> stack, int idx)
+        {
+            // perf: a path is up to 1 MiB; it is measured and hashed per frame, not per key.
+            if (stack[idx].Level != null) return true;
+            var path = PathOf(stack, idx);
+            return _filed.Contains(path) || _bytes + SynxNum.Utf8Len(path) <= MaxMetadataPathBytes;
+        }
+
+        public void Declare(Dictionary<string, Dictionary<string, SynxMeta>> metadata, List<Frame> stack, int idx,
+            string key, SynxMeta meta)
+        {
+            var frame = stack[idx];
+            if (frame.Level == null)
+            {
+                var path = PathOf(stack, idx);
+                if (_filed.Add(path)) _bytes += SynxNum.Utf8Len(path);
+                if (!metadata.TryGetValue(path, out frame.Level))
+                    metadata[path] = frame.Level = new Dictionary<string, SynxMeta>(StringComparer.Ordinal);
+            }
+            frame.Level[key] = meta;
+        }
     }
 
     private sealed class BlockState
@@ -657,6 +756,15 @@ internal static class SynxParserCore
         public required int Indent { get; init; }
         public required string Key { get; init; }
         public required int StackIdx { get; init; }
+        /// <summary>The key is under <c>:secret</c>.</summary>
+        public required bool Secret { get; init; }
+    }
+
+    private static bool HasSecret(List<string> markers)
+    {
+        foreach (var m in markers)
+            if (SynxMeta.NamesSecret(m)) return true;
+        return false;
     }
 
     /// <summary>One key line. perf: the value stays a slice of the line; it is copied only by the cast that stores it.</summary>
@@ -962,7 +1070,7 @@ internal static class SynxParserCore
     }
 
     /// <summary>SYNX §8.3 typed casting.</summary>
-    private static SynxValue CastTyped(ReadOnlySpan<char> val, string hint) => hint switch
+    internal static SynxValue CastTyped(ReadOnlySpan<char> val, string hint) => hint switch
     {
         "int" => new SynxValue.Int(SynxNum.TryParseI64(val, out var i) ? i : 0),
         "float" => new SynxValue.Float(SynxNum.TryParseF64(val, out var f) ? f : 0),

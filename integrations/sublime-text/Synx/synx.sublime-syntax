@@ -7,29 +7,35 @@ scope: source.synx
 version: 2
 file_extensions:
   - synx
+variables:
+  key: '[^\s\[:#/\-(][^\s\[:(]*'
+  cast: '\([\w:]+\)'
+  constraints: '\[(?:[^\[\]]|\[[^\]]*\])*\]'
+  markers: '(?::[^\s:]*)*'
 contexts:
   main:
-    - match: ^(\s*)(#!mode:[^\n]*)$
+    - match: ^(\s*)(#!mode:.*)$
       captures:
         1: punctuation.whitespace.synx
         2: keyword.control.directive.synx
-    - match: ^(\s*)(!active|!lock|!tool|!schema|!static)\s*$
+    - match: ^(\s*)(!active|!lock|!tool|!schema|!llm)\s*$
       captures:
         1: punctuation.whitespace.synx
         2: keyword.control.directive.synx
-    - match: ^(\s*)(!include)(\s+)([^\n]+)$
+    - match: ^(\s*)(!include|!use)(\s+)(.+)$
       captures:
         1: punctuation.whitespace.synx
         2: keyword.control.directive.synx
         3: punctuation.whitespace.synx
         4: string.unquoted.path.synx
-    - match: ^(\s*)(![^\n]+)$
+    # before the line comment rule, which would take the fence
+    - match: ^\s*(###)\s*$
       captures:
-        1: punctuation.whitespace.synx
-        2: keyword.control.directive.synx
-    - match: ^(\s*)#[^\n]*$
+        1: punctuation.definition.comment.block.synx
+      push: block_comment
+    - match: ^\s*#.*$
       scope: comment.line.number-sign.synx
-    - match: ^(\s*)//[^\n]*$
+    - match: ^\s*//.*$
       scope: comment.line.double-slash.synx
     - match: ^(\s*)-\s+((?:\S|\s+(?!\s|//|#))*)(?:\s+(//|#)(.*))?$
       captures:
@@ -37,10 +43,14 @@ contexts:
         2: string.unquoted.synx
         3: punctuation.definition.comment.synx
         4: comment.line.inline.synx
-    - match: ^(\s*)(###)\s*$
-      scope: punctuation.definition.comment.block.synx
-      push: block_comment
-    - match: ^(\s*)([a-zA-Z_][a-zA-Z0-9_.]*(?:\([^)]*\))?(?:\[[^\]]+\])?(?::[a-zA-Z_][a-zA-Z0-9_]*)*)(?:\s+((?:\S|\s+(?!\s|//|#))*))?(?:\s+(//|#)(.*))?$
+    # `key |` and `key |+`: everything indented deeper than the key is text
+    - match: ^(\s*)({{key}}(?:{{cast}})?(?:{{constraints}})?{{markers}})\s+(\|\+?)\s*$
+      captures:
+        1: punctuation.whitespace.synx
+        2: entity.name.tag.key.synx
+        3: keyword.operator.pipe.synx
+      push: block_text
+    - match: ^(\s*)({{key}}(?:{{cast}})?(?:{{constraints}})?{{markers}})(?:\s+((?:\S|\s+(?!\s|//|#))*))?(?:\s+(//|#)(.*))?$
       captures:
         1: punctuation.whitespace.synx
         2: entity.name.tag.key.synx
@@ -51,4 +61,10 @@ contexts:
   block_comment:
     - meta_scope: comment.block.synx
     - match: ^\s*###\s*$
+      pop: true
+
+  block_text:
+    - meta_content_scope: string.unquoted.block.synx
+    # \1 is the indent of the key line
+    - match: ^(?!\1\s|\s*$)
       pop: true

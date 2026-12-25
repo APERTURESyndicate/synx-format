@@ -12,14 +12,17 @@
 //! ```
 
 // safety: the crate reads documents it has no reason to trust, and has no
-// `unsafe` of its own — the compiler keeps it that way.
-#![forbid(unsafe_code)]
+// `unsafe` of its own — the compiler keeps it that way. Windows has one
+// exception, a system call std does not offer: `own_file::names_of`.
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(windows, deny(unsafe_code))]
 
 mod value;
 mod parser;
 mod engine;
 mod format;
 mod calc;
+mod own_file;
 pub(crate) mod rng;
 pub mod binary;
 pub mod diff;
@@ -157,6 +160,13 @@ impl Synx {
         if !matches!(result.root, Value::Object(_)) {
             return Err("the root of this .synxb file is not an object; it has no text form".to_string());
         }
+        // safety: a declaration stands on the line of its key, and its texts
+        // are the file's author's. A marker with a newline in it wrote
+        // `!active` and keys with markers of their own into the text of a
+        // file flagged static. A declaration read from a line has none.
+        if result.metadata.values().flat_map(|keys| keys.values()).any(|meta| meta.texts().any(|t| t.contains('\n'))) {
+            return Err("a declaration of this .synxb file has no text form".to_string());
+        }
         let resolved = binary::is_resolved(data);
         let mut out = String::new();
         if result.tool {
@@ -181,13 +191,19 @@ impl Synx {
             out.push_str(&inc.alias);
             out.push('\n');
         }
+        // safety: a path and an alias are strings of the file's author. A
+        // newline in one started a line of its own — `!active`, a key with a
+        // marker — in the text of a file flagged static.
+        if !result.includes.is_empty() && parse(&out).includes != result.includes {
+            return Err("an !include line of this .synxb file has no text form".to_string());
+        }
         if !out.is_empty() {
             out.push('\n');
         }
         // An unresolved active document goes through the declared writer even
         // without declarations: the plain one writes an empty list as
         // `key:join`, a marker the next `resolve` would apply.
-        if result.metadata.is_empty() && !(result.mode == Mode::Active && !resolved) {
+        if result.metadata.is_empty() && (result.mode != Mode::Active || resolved) {
             out.push_str(&serialize(&result.root, 0));
         } else {
             synxl::write_synx_declared(&mut out, &result.root, &result.metadata);

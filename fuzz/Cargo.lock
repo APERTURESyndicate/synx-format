@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "synx-core"
-version = "3.8.1"
+version = "3.8.2"
 dependencies = [
  "ed25519-dalek",
  "foldhash",

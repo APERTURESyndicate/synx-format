@@ -115,7 +115,7 @@ Result:
 
 ### 2.4 Lists
 
-The `- ` (dash + space) symbol creates a list item. Items without names form an ordered collection.
+The `- ` (dash + space) symbol creates a list item. Items without names form an ordered collection. A dash with nothing after it is not an item: the line is skipped, and the lines nested under it belong to the key above. Start an object item with its first key on the dash line (`- name Ann`).
 
 ```synx
 inventory
@@ -568,10 +568,10 @@ Result: `["red", "green", "blue"]`
 words:split:space hello world foo
 
 // Pipe delimiter
-flags:split:pipe read write execute
+flags:split:pipe read|write|execute
 ```
 
-Supported delimiter keywords: `space`, `pipe`, `dash`, `dot`, `semi`, `tab`
+Supported delimiter keywords: `space`, `pipe`, `dash`, `dot`, `semi`, `tab`, `slash`. Any other word is the delimiter as it is written: `:split:comma` splits at the word "comma".
 
 **Auto-casting:**
 ```synx
@@ -586,7 +586,7 @@ Result: `[1, 2, 3]` (auto-detected as integers)
 
 #### `:join` — Join Array into String
 
-Joins array elements into a string with a delimiter.
+Joins array elements into a string with a delimiter. The keywords are those of `:split`.
 
 **Default delimiter (comma):**
 ```synx
@@ -598,7 +598,7 @@ tags:join
   - adventure
 ```
 
-Result: `"action, rpg, adventure"`
+Result: `"action,rpg,adventure"`
 
 **With delimiter keyword:**
 ```synx
@@ -752,7 +752,7 @@ instance_id:once:uuid
 # → "550e8400-e29b-41d4-a716-446655440000" (stable across parses)
 
 created_at:once:timestamp
-# → "2026-04-01T12:00:00Z" (frozen at first parse)
+# → "1775044800" (Unix time in seconds, frozen at first parse)
 ```
 
 Types: `uuid`, `timestamp`, `random`.

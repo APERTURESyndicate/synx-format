@@ -17,18 +17,18 @@
 
 ## Frozen reference (3.6.0)
 
-As of **April 2026**, **SYNX 3.6.0** is **frozen**: the normative definition is [`docs/spec/SYNX-3.6-NORMATIVE.md`](docs/spec/SYNX-3.6-NORMATIVE.md), and the reference implementation is **`synx-core` 3.6.x** checked by [`tests/conformance/`](tests/conformance/). **PATCH** releases may only restore that contract (bugs, spec alignment); new surface syntax stays **additive** until a new normative version (for example 3.7). Full policy: [`docs/spec/CORE-FREEZE.md`](docs/spec/CORE-FREEZE.md).
+As of **April 2026**, **SYNX 3.6.0** is **frozen**: the normative definition is [`docs/spec/SYNX-3.6-NORMATIVE.md`](../../../docs/spec/SYNX-3.6-NORMATIVE.md), and the reference implementation is **`synx-core` 3.6.x** checked by [`tests/conformance/`](../../../tests/conformance/). **PATCH** releases may only restore that contract (bugs, spec alignment); new surface syntax stays **additive** until a new normative version (for example 3.7). Full policy: [`docs/spec/CORE-FREEZE.md`](../../../docs/spec/CORE-FREEZE.md).
 
 ---
 
 ## Documentation and repo map
 
-- **[docs/SYNX_AT_A_GLANCE.md](docs/SYNX_AT_A_GLANCE.md)** — single-page overview: paths, parsers, fuzz/C#, AI/Claude, benchmarks, verification scripts  
-- **[docs/README.md](docs/README.md)** — index of guides, specification, and benchmark docs  
-- **[docs/repository-layout.md](docs/repository-layout.md)** — full tree (parsers, integrations, bindings)  
-- **[parsers/README.md](parsers/README.md)** — parser implementations (Rust, TS, C#, C++, Go cgo, Swift, Kotlin/JVM, Mojo↔Python, tree-sitter)  
-- **[integrations/README.md](integrations/README.md)** — VS Code, Visual Studio, Sublime, Neovim, MCP, LSP  
-- **[docs/claude.md](docs/claude.md)** — Claude Desktop (MCP), Anthropic prompt helpers, tokenizer notes  
+- **[docs/SYNX_AT_A_GLANCE.md](../../../docs/SYNX_AT_A_GLANCE.md)** — single-page overview: paths, parsers, fuzz/C#, AI/Claude, benchmarks, verification scripts  
+- **[docs/README.md](../../../docs/README.md)** — index of guides, specification, and benchmark docs  
+- **[docs/repository-layout.md](../../../docs/repository-layout.md)** — full tree (parsers, integrations, bindings)  
+- **[parsers/README.md](../../../parsers/README.md)** — parser implementations (Rust, TS, C#, C++, Go cgo, Swift, Kotlin/JVM, Mojo↔Python, tree-sitter)  
+- **[integrations/README.md](../../../integrations/README.md)** — VS Code, Visual Studio, Sublime, Neovim, MCP, LSP  
+- **[docs/anthropic/claude.md](../../../docs/anthropic/claude.md)** — Claude Desktop (MCP), Anthropic prompt helpers, tokenizer notes  
 
 ---
 
@@ -142,13 +142,13 @@ Capabilities: **real-time diagnostics** (15 checks), **completion** (markers, co
 cargo install --path crates/synx-lsp
 ```
 
-Full editor matrix: [`crates/synx-lsp/README.md`](crates/synx-lsp/README.md).
+Full editor matrix: [`crates/synx-lsp/README.md`](../../../crates/synx-lsp/README.md).
 
 ---
 
 ## Claude & MCP
 
-Use **[`docs/claude.md`](docs/claude.md)** to connect **Claude Desktop** (or any MCP client) to **`integrations/mcp/synx-mcp`** — validate / parse / format `.synx` from the agent without guessing syntax.
+Use **[`docs/anthropic/claude.md`](../../../docs/anthropic/claude.md)** to connect **Claude Desktop** (or any MCP client) to **`integrations/mcp/synx-mcp`** — validate / parse / format `.synx` from the agent without guessing syntax.
 
 ---
 
@@ -163,7 +163,7 @@ Validate `.synx` files in CI:
     strict: true
 ```
 
-See [`.github/actions/synx/action.yml`](.github/actions/synx/action.yml) for all inputs.
+See [`.github/actions/synx/action.yml`](../../../.github/actions/synx/action.yml) for all inputs.
 
 ---
 
@@ -176,7 +176,7 @@ cd tree-sitter-synx
 npm install && npx tree-sitter generate
 ```
 
-See [`tree-sitter-synx/README.md`](tree-sitter-synx/README.md). Queries live in `tree-sitter-synx/queries/` (`highlights.scm`, `folds.scm`).
+See [`tree-sitter-synx/README.md`](../../../tree-sitter-synx/README.md). Queries live in `tree-sitter-synx/queries/` (`highlights.scm`, `folds.scm`).
 
 ---
 
@@ -191,13 +191,13 @@ cargo +nightly fuzz run fuzz_parse -- -max_total_time=60
 
 In practice we’ve run `fuzz_parse` at scale (≈ **50M executions** across a large corpus); the parser/engine held up after fixing a single root-cause formatting panic.
 
-See [`crates/synx-core/fuzz/README.md`](crates/synx-core/fuzz/README.md) and the checked-in coverage report at `crates/synx-core/fuzz/coverage/fuzz_parse/html/`.
+See [`crates/synx-core/fuzz/README.md`](../../../crates/synx-core/fuzz/README.md) and the checked-in coverage report at `crates/synx-core/fuzz/coverage/fuzz_parse/html/`.
 
 ---
 
 ## Architecture (VS Code extension)
 
-Source: [`integrations/vscode/synx-vscode/`](integrations/vscode/synx-vscode/). The extension is **zero-dependency** — no external runtime, no native modules. Everything runs as pure TypeScript inside VS Code:
+Source: [`integrations/vscode/synx-vscode/`](../../../integrations/vscode/synx-vscode/). The extension is **zero-dependency** — no external runtime, no native modules. Everything runs as pure TypeScript inside VS Code:
 
 ```
 integrations/vscode/synx-vscode/src/
@@ -344,7 +344,7 @@ Problem: the model adds wrappers, comments, and readability edits that fail stri
 
 ### Run Your Own Benchmarks
 
-Test any LLM against SYNX format. See [benchmarks/llm-tests/README.md](benchmarks/llm-tests/README.md) for details:
+Test any LLM against SYNX format. See [benchmarks/llm-tests/README.md](../../../benchmarks/llm-tests/README.md) for details:
 
 ```bash
 cd benchmarks/llm-tests
@@ -362,7 +362,7 @@ python llm_benchmark.py
 python format_results.py llm_results.json
 ```
 
-**See [benchmarks/llm-tests/GUIDE.md](benchmarks/llm-tests/GUIDE.md) for advanced options and detailed results interpretation.**
+**See [benchmarks/llm-tests/GUIDE.md](../../../benchmarks/llm-tests/GUIDE.md) for advanced options and detailed results interpretation.**
 
 ## Install (v3.6.0)
 
@@ -379,7 +379,7 @@ dotnet add package APERTURESyndicate.Synx
 # Browse: https://www.nuget.org/packages/APERTURESyndicate.Synx
 ```
 
-Until **`APERTURESyndicate.Synx`** appears on nuget.org, consume the library from this repo: `dotnet add reference parsers/dotnet/src/Synx.Core/Synx.Core.csproj` (or run **`.\publish-csharp.bat`** without `NUGET_API_KEY` and add the `.nupkg` under `artifacts/nuget` as a local feed). Details: [`parsers/dotnet/README.md`](parsers/dotnet/README.md).
+Until **`APERTURESyndicate.Synx`** appears on nuget.org, consume the library from this repo: `dotnet add reference parsers/dotnet/src/Synx.Core/Synx.Core.csproj` (or run **`.\publish-csharp.bat`** without `NUGET_API_KEY` and add the `.nupkg` under `artifacts/nuget` as a local feed). Details: [`parsers/dotnet/README.md`](../../../parsers/dotnet/README.md).
 
 ### Maintainer: publish C# to NuGet
 
@@ -387,9 +387,9 @@ PowerShell: **`.\publish-csharp.bat`** with **`$env:NUGET_API_KEY`** set to the 
 
 ### Ready to `git push` or ship?
 
-- Run quality checks when you change core behavior: [`scripts/verify-release-quality.ps1`](scripts/verify-release-quality.ps1) / [`scripts/verify-release-quality.sh`](scripts/verify-release-quality.sh) as appropriate.
+- Run quality checks when you change core behavior: [`scripts/verify-release-quality.ps1`](../../../scripts/verify-release-quality.ps1) / [`scripts/verify-release-quality.sh`](../../../scripts/verify-release-quality.sh) as appropriate.
 - Do **not** commit secrets (`NUGET_API_KEY`, PyPI tokens); `artifacts/` is gitignored.
-- For a new **NuGet** version, bump **`Version`** in [`parsers/dotnet/src/Synx.Core/Synx.Core.csproj`](parsers/dotnet/src/Synx.Core/Synx.Core.csproj), then **`.\publish-csharp.bat`**.
+- For a new **NuGet** version, bump **`Version`** in [`parsers/dotnet/src/Synx.Core/Synx.Core.csproj`](../../../parsers/dotnet/src/Synx.Core/Synx.Core.csproj), then **`.\publish-csharp.bat`**.
 
 ## Binding API Parity (v3.6.0)
 
@@ -509,7 +509,7 @@ web_search
 
 → `{ "tool": "web_search", "params": { "query": "latest Rust release", "lang": "en", "max_results": 5 } }`
 
-Combine with `!schema` for tool definitions, or with `!active` for dynamic parameters. See [GUIDE.md](docs/guides/GUIDE.md#-llm-tool-use-tool) for full documentation.
+Combine with `!schema` for tool definitions, or with `!active` for dynamic parameters. See [GUIDE.md](../../../docs/guides/GUIDE.md#-llm-tool-use-tool) for full documentation.
 
 ## 📖 Documentation / Guides
 
@@ -517,12 +517,7 @@ Complete SYNX guides with all 24 markers, benchmarks, code examples, and archite
 
 | Language | Guide |
 |---|---|
-| 🇬🇧 **English** | [GUIDE.md](docs/guides/GUIDE.md) |
-| 🇷🇺 **Russian** | [GUIDE_RU.md](docs/guides/GUIDE_RU.md) |
-| 🇨🇳 **Chinese** | [GUIDE_ZH.md](docs/guides/GUIDE_ZH.md) |
-| 🇪🇸 **Español** | [GUIDE_ES.md](docs/guides/GUIDE_ES.md) |
-| 🇯🇵 **Japanese** | [GUIDE_JA.md](docs/guides/GUIDE_JA.md) |
-| 🇩🇪 **Deutsch** | [GUIDE_DE.md](docs/guides/GUIDE_DE.md) |
+| 🇬🇧 **English** | [GUIDE.md](../../../docs/guides/GUIDE.md) |
 
 ## 🔒 Security
 
@@ -563,7 +558,7 @@ Options { max_include_depth: Some(32), ..Default::default() }
 - **[SPECIFICATION_EN.md (English)](https://github.com/kaiserrberg/synx-format/blob/main/docs/spec/SPECIFICATION_EN.md)**
 - **[SPECIFICATION_RU.md (Russian)](https://github.com/kaiserrberg/synx-format/blob/main/docs/spec/SPECIFICATION_RU.md)**
 
-How this repo is organized: [docs/repository-layout.md](docs/repository-layout.md).
+How this repo is organized: [docs/repository-layout.md](../../../docs/repository-layout.md).
 
 
 ## Links

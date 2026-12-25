@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import fs from 'node:fs';
 import { packForLlm, estimateVsJson } from './index.js';
 
 function parseArgs(argv) {
@@ -39,7 +38,10 @@ function parseArgs(argv) {
 
 async function main() {
   const args = parseArgs(process.argv);
-  const raw = await fs.promises.readFile(0, 'utf8');
+  // fs.promises.readFile takes no descriptor, and a stream reads pipes on every platform
+  process.stdin.setEncoding('utf8');
+  let raw = '';
+  for await (const chunk of process.stdin) raw += chunk;
   const data = JSON.parse(raw);
   if (args.stats) {
     console.error(JSON.stringify(estimateVsJson(data), null, 2));

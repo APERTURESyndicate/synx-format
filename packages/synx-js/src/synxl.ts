@@ -31,7 +31,7 @@
 import {
   parseData, castType, parseConstraints, parseI64, rootKeyLines, inputText, keysOf, metaMapOf,
   compareUnicodeScalar, scalarLength, expandExponent, SynxError,
-  SYNXL_VERSION, MAX_SYNXL_RECORD_BYTES, MAX_SYNXL_FIELDS, MAX_SYNXL_FIELD_NAME_BYTES,
+  SYNXL_VERSION, MAX_SYNXL_RECORD_BYTES, MAX_SYNXL_FIELDS, MAX_SYNXL_FIELD_NAME_BYTES, itemMetaOf, secretItem,
   MAX_SYNXL_FIELD_LISTS, MAX_SYNXL_RECORDS,
 } from './parser';
 import { toCanonicalJSONString } from './json';
@@ -55,7 +55,7 @@ import type {
 // and two text helpers are declared in modules the entry point can read
 // without loading this one; they stay part of what this module exports.
 export {
-  SYNXL_VERSION, MAX_SYNXL_RECORD_BYTES, MAX_SYNXL_FIELDS, MAX_SYNXL_FIELD_NAME_BYTES,
+  SYNXL_VERSION, MAX_SYNXL_RECORD_BYTES, MAX_SYNXL_FIELDS, MAX_SYNXL_FIELD_NAME_BYTES, itemMetaOf, secretItem,
   MAX_SYNXL_FIELD_LISTS, MAX_SYNXL_RECORDS, matchesLinear, scalarLength, expandExponent,
 };
 
@@ -86,7 +86,9 @@ export type SynxlErrorCondition =
   | 'NonDeterministicTypeHint'
   | 'BlockCombinedWithType'
   | 'ZeroArityFieldList'
-  | 'LimitExceeded';
+  | 'LimitExceeded'
+  /** Writing only: a field or a value that has no SYNXL rendering (§14.3). */
+  | 'Unwritable';
 
 /**
  * A SYNXL hard error (§11.1). Subclasses `SynxError` — callers catching the
@@ -1336,7 +1338,15 @@ function synxScalarText(value: SynxValue): string | null {
   if (!needsQuote) return value;
   if (value.indexOf('"') === -1) return `"${value}"`;
   if (value.indexOf("'") === -1) return `'${value}'`;
-  return null; // both quote characters present → carry it as a `|+` body
+  // Both quote characters: a `|+` body carries it, unless the body would drop
+  // whitespace at the edges or a `CR`. SYNX takes a value's outer quotes off
+  // without looking between them, so it may stand in quotes too.
+  return bodyKeeps(value) ? null : `"${value}"`;
+}
+
+/** Does a `|+` body give this one-line text back? */
+function bodyKeeps(value: string): boolean {
+  return value.indexOf('\r') === -1 && value === trimUnicode(value);
 }
 
 /** Effective type of a field for writing: `(type)` wins over `type:` (§8.2). */
@@ -1372,7 +1382,10 @@ function inlineText(value: SynxValue, type?: string): string | null {
   // §14.3 — a non-finite float is written as an empty part, reading back as
   // `null`, which is also what the JSON projection carries.
   if (typeof value === 'number') return numberText(value) ?? '';
-  if (typeof value !== 'string') return null; // objects / arrays are block-only
+  if (typeof value !== 'string') {
+    // Objects and arrays are block-only; a secret is its mask, one plain word.
+    return isSecretValue(value) ? inlineText('[SECRET]', type) : null;
+  }
   if (value === '') return '""';
   // A `CR` is ordinary content in an inline part (only `CRLF` is a line ending,
   // §3.2) and quoting carries it fine. Promoting it to a `|+` body would lose
@@ -1396,17 +1409,93 @@ function inlineText(value: SynxValue, type?: string): string | null {
   if (!needsQuote) return value;
   if (value.indexOf('"') === -1) return `"${value}"`;
   if (value.indexOf("'") === -1) return `'${value}'`;
-  // Both quote characters present. §7.1 step 3 falls back to *unquoted* on
-  // trailing garbage after a closing quote, so a value that only needs quoting
-  // because it starts with one round-trips bare. Promote only when something
-  // else — a `;`, edge whitespace, a reserved prefix — forces the issue.
-  const onlyLeadingQuote =
-    (value.charCodeAt(0) === 34 || value.charCodeAt(0) === 39) &&
-    value === trimUnicode(value) &&
-    value.indexOf(';') === -1 &&
-    value.indexOf('\r') === -1 &&
-    !value.startsWith('#') && !value.startsWith('//') && !value.startsWith('!');
-  return onlyLeadingQuote ? value : null;
+  return null; // both quote characters present → §14.3 promotes it
+}
+
+/**
+ * Does a column of this type read a number or a bool as a value at all?
+ * `type_takes` in synx-core.
+ *
+ * §8.2 — what does not cast comes back as null: `1.5` in an `int` column, or a
+ * number in a `bool` one, was written there and lost. A block field has no
+ * type to cast by (§5.3.2), so that is where it goes.
+ */
+function typeTakes(value: SynxValue, type?: string): boolean {
+  if (type !== 'int' && type !== 'float' && type !== 'bool') return true;
+  if (typeof value === 'boolean') return type === 'bool';
+  if (typeof value === 'bigint') return type !== 'bool';
+  // A number that is not finite is written as an empty part.
+  if (typeof value !== 'number' || !Number.isFinite(value)) return true;
+  if (type === 'float') return true;
+  return type === 'int' && Number.isInteger(value) && value >= -9223372036854775808 && value < 9223372036854775808;
+}
+
+/**
+ * Could this text, which no quoting can hold, stand on a record line as it is?
+ *
+ * §7.1 step 3 reads a quote that does not close its part as an ordinary
+ * character. Whether it closes depends on the fields after it — `'x "q"` next
+ * to `1'` is one quoted part — so the line itself has the last word: see
+ * {@link lineReadsBack}.
+ */
+function mayStandBare(value: string, type?: string): boolean {
+  return value.indexOf('\n') === -1 && value.indexOf(';') === -1 && value === trimSpacesTabs(value) &&
+    (type ? castTyped(value, type).value === value : castAuto(value) === value);
+}
+
+/** Does a block field give this inline value back? A `|+` body drops whitespace at its edges and a bare `CR`. */
+function blockKeeps(value: SynxValue): boolean {
+  if (typeof value !== 'string') return true;
+  const text = synxScalarText(value);
+  // Quoted around both kinds of quote: a block holds it only that way, and
+  // quotes are the last resort.
+  if (text !== null && (value.indexOf('"') === -1 || value.indexOf("'") === -1 || text === value)) return true;
+  return bodyKeeps(value);
+}
+
+/** The parts of a record as one line. A `CR` at its end would join the `LF` into a line ending (§3.2); a space, which the reader trims, keeps them apart. */
+function recordLine(texts: readonly string[]): string {
+  const line = trimTrailingSpacesTabs(texts.join('; '));
+  return line.endsWith('\r') ? `${line} ` : line;
+}
+
+/** Is a record line read as exactly these fields? `texts` are the parts as written, `values` what they stand for. */
+function lineReadsBack(texts: readonly string[], values: readonly SynxValue[]): boolean {
+  const line = recordLine(texts);
+  // §3.3 an indented line is block content, §3.5 a comment is nothing, §4 `!` is a directive.
+  if (isUnicodeSpace(line.charCodeAt(0)) || line.startsWith('#') || line.startsWith('//') || line.startsWith('!')) return false;
+  const parts = splitRecordLine(line);
+  return parts.length === texts.length &&
+    parts.every((part, i) => part.value === (typeof values[i] === 'string' ? values[i] : texts[i]));
+}
+
+/**
+ * {@link lineReadsBack} answered from the parts alone, for the lines where no
+ * part can reach into another: `false` means only that the line has to be
+ * split to know.
+ *
+ * perf: every record of a group with a bare column was joined and split again,
+ * which was a third of the time of writing it.
+ */
+function plainlyReadsBack(
+  row: readonly (string | null)[], inline: readonly number[], rec: SynxObject, fields: readonly SynxlField[],
+): boolean {
+  let empty = true;
+  for (let k = 0; k < inline.length; k++) {
+    const i = inline[k];
+    const text = row[i] ?? '';
+    if (text === '') continue;
+    empty = false;
+    const first = text.charCodeAt(0);
+    if (first === 34 || first === 39) {
+      // Quoted by the writer: it closes on its own last character. Text that
+      // stands bare and begins with a quote may close on a later part.
+      if (text.indexOf(text.charAt(0), 1) !== text.length - 1 || cellOf(rec, fields[i].name) === text) return false;
+    } else if (text.indexOf(';') !== -1 || (k === 0 && (first === 35 || first === 33 || first === 47 || isUnicodeSpace(first)))) {
+      return false;
+    }
+  }
+  return !empty;
 }
 
 /** A `:secret` value (branded by the engine; see SynxSecret). */
@@ -1424,7 +1513,11 @@ function isGroup(v: unknown): v is SynxObject {
 
 /** May this value share the `- ` line of a list item? */
 function dashLineSafe(v: SynxValue): boolean {
-  if (typeof v === 'string') return v !== '' && v.indexOf('\n') === -1 && synxScalarText(v) !== null;
+  // After a key, `#` and `//` begin a comment: `- _value #` read back as an
+  // empty group.
+  if (typeof v === 'string') {
+    return v !== '' && v.indexOf('\n') === -1 && !v.startsWith('#') && !v.startsWith('//') && synxScalarText(v) !== null;
+  }
   if (v === null || typeof v !== 'object' || isSecretValue(v)) return true;
   if (Array.isArray(v)) return false;
   return Object.keys(v).length === 0;
@@ -1437,9 +1530,14 @@ function isControl(c: number): boolean {
   return c < 0x20 || (c >= 0x7f && c <= 0x9f);
 }
 
+/** Keys the reader drops, with everything under them. */
+function isReservedKey(key: string): boolean {
+  return key === '__proto__' || key === 'constructor' || key === 'prototype';
+}
+
 /** Whether `key`, written at the start of a line, is read back as that key and nothing else. */
 function keyReadsBack(key: string): boolean {
-  if (key === '') return false;
+  if (key === '' || isReservedKey(key)) return false;
   const first = key.charCodeAt(0);
   // `-`, `#`, `/`, `[`, `:`, `(` cannot open a key.
   if (first === 45 || first === 35 || first === 47 || first === 91 || first === 58 || first === 40) return false;
@@ -1468,7 +1566,8 @@ function keyReadsBack(key: string): boolean {
  * switched the document to active mode, a line break began new lines — a map
  * with caller-chosen keys, saved and loaded, could read the server's
  * environment. A character that would end the key or start something else is
- * written as `_`; a key that reads back as itself is untouched.
+ * written as `_`; a key the reader drops (`constructor`, `prototype`,
+ * `__proto__`) gets one after it; a key that reads back as itself is untouched.
  */
 function writableKey(key: string): string {
   if (keyReadsBack(key)) return key;
@@ -1483,7 +1582,8 @@ function writableKey(key: string): string {
       || (i === 0 && (c === 45 || c === 35 || c === 47 || c === 33));
     out += breaks ? '_' : ch;
   }
-  return out === '' ? '_' : out;
+  if (out === '') return '_';
+  return isReservedKey(out) ? `${out}_` : out;
 }
 
 /**
@@ -1528,8 +1628,39 @@ function writeOrder(obj: SynxObject, sorted: boolean): string[] {
 
 // ─── Block writer ─────────────────────────────────────────
 
+/** Where a writer puts its lines. */
+interface Lines {
+  push(line: string): unknown;
+}
+
+/**
+ * The text of a whole document, joined as it grows.
+ *
+ * perf: every line was kept until one `join` at the end — 5 million strings
+ * for the 55 MiB text of a 4.6 KB `.synxb`, a peak of 670 MiB (B-038.5).
+ */
+class TextSink implements Lines {
+  private lines: string[] = [];
+  private text = '';
+
+  push(line: string): void {
+    if (this.lines.push(line) === 1024) this.join();
+  }
+
+  /** Every line so far, each with its `\n`. */
+  take(): string {
+    if (this.lines.length > 0) this.join();
+    return this.text;
+  }
+
+  private join(): void {
+    this.text += this.lines.join('\n') + '\n';
+    this.lines.length = 0;
+  }
+}
+
 /** `key |+` plus an indented body (§14.3). */
-function emitMultiline(name: string, body: string, indent: number, out: string[], step: number): void {
+function emitMultiline(name: string, body: string, indent: number, out: Lines, step: number): void {
   const pad = ' '.repeat(indent);
   out.push(`${pad}${name} |+`);
   const inner = pad + ' '.repeat(step);
@@ -1546,8 +1677,41 @@ function emitMultiline(name: string, body: string, indent: number, out: string[]
   }
 }
 
+/** The key of `keys` an item carries on its `- ` line, and whether it is written again below. */
+function dashHead(item: SynxObject, keys: string[]): { head: number; repeatHead: boolean } {
+  // The `- ` line has to carry a key whose value fits on it; SYNX attaches
+  // everything deeper to the *item*, not to that key.
+  let head = -1;
+  for (let i = 0; i < keys.length && head < 0; i++) if (dashLineSafe(item[keys[i]])) head = i;
+  // §14.1 — an item is an object only when a deeper line follows its `- ` line:
+  // a one-key item came back as a string, and an item with no value that fits
+  // the line lost its head. Writing the head again in full below covers both (a
+  // repeated key is legal; the last one wins).
+  return { head: head < 0 ? 0 : head, repeatHead: head < 0 || keys.length === 1 };
+}
+
+/** Whether the last line the block writer puts out for a value is the key of an empty group. */
+function endsOpen(value: SynxValue, depth: number): boolean {
+  if (depth > MAX_WRITE_DEPTH) return false;
+  if (Array.isArray(value)) return value.length > 0 && itemEndsOpen(value[value.length - 1], depth + 1);
+  if (!isGroup(value)) return false;
+  const keys = writeOrder(value, false);
+  return keys.length === 0 || endsOpen(value[keys[keys.length - 1]], depth + 1);
+}
+
+/** {@link endsOpen} for a list item, whose head key is not where it is in the order. */
+function itemEndsOpen(item: SynxValue, depth: number): boolean {
+  if (!isGroup(item)) return false;
+  const keys = writeOrder(item, false);
+  if (keys.length === 0) return false;
+  const { head, repeatHead } = dashHead(item, keys);
+  let last = keys.length - 1;
+  if (last === head && !repeatHead) last--;
+  return last >= 0 && endsOpen(item[keys[last]], depth + 1);
+}
+
 /** Write one `- item` list entry. */
-function emitListItem(item: SynxValue, indent: number, out: string[], step: number, depth: number, sorted: boolean): void {
+function emitListItem(item: SynxValue, indent: number, out: Lines, step: number, depth: number, sorted: boolean): void {
   if (depth > MAX_WRITE_DEPTH) return;
   const pad = ' '.repeat(indent);
   if (isGroup(item)) {
@@ -1558,16 +1722,7 @@ function emitListItem(item: SynxValue, indent: number, out: string[], step: numb
       return;
     }
     const names = keyNames(item, keys);
-    // The `- ` line has to carry a key whose value fits on it; SYNX attaches
-    // everything deeper to the *item*, not to that key.
-    let head = -1;
-    for (let i = 0; i < keys.length && head < 0; i++) if (dashLineSafe(item[keys[i]])) head = i;
-    // §14.1 — an item is an object only when a deeper line follows its `- `
-    // line: a one-key item came back as a string, and an item with no value
-    // that fits the line lost its head. Writing the head again in full below
-    // covers both (a repeated key is legal; the last one wins).
-    const repeatHead = head < 0 || keys.length === 1;
-    if (head < 0) head = 0;
+    const { head, repeatHead } = dashHead(item, keys);
     const headKey = keys[head];
     const text = synxScalarText(item[headKey]);
     const name = names?.get(headKey) ?? headKey;
@@ -1593,6 +1748,12 @@ function emitListItem(item: SynxValue, indent: number, out: string[], step: numb
   // safety: a list item is one line and SYNX has no block form for it, so a
   // line break is written as a space. Written as it was, the rest of the text
   // became lines of its own: keys in a `.synx`, forged records in a SYNXL block.
+  // Without a text of its own here and without a line break, ` #` or ` //`,
+  // it holds both kinds of quote: a list has no block, so quotes go around it.
+  if (typeof item === 'string' && item.indexOf('\n') === -1 && item.indexOf(' //') === -1 && item.indexOf(' #') === -1) {
+    out.push(`${pad}- "${item}"`);
+    return;
+  }
   out.push(`${pad}- ${typeof item === 'string' ? item.replace(LINE_BREAKS, ' ') : ''}`);
 }
 
@@ -1601,7 +1762,7 @@ const LINE_BREAKS = /[\n\r]/g;
 
 /** Write `name value` as SYNX at `indent` columns; `name` is the key as it goes on the line. */
 function emitNamedEntry(
-  name: string, value: SynxValue, indent: number, out: string[], step: number, depth: number, sorted: boolean,
+  name: string, value: SynxValue, indent: number, out: Lines, step: number, depth: number, sorted: boolean,
 ): void {
   if (depth > MAX_WRITE_DEPTH) return;
   const pad = ' '.repeat(indent);
@@ -1628,7 +1789,7 @@ function emitNamedEntry(
 }
 
 /** Write the entries of one object at `indent` columns. */
-function emitObject(obj: SynxObject, indent: number, out: string[], step: number, depth: number, sorted: boolean): void {
+function emitObject(obj: SynxObject, indent: number, out: Lines, step: number, depth: number, sorted: boolean): void {
   const keys = writeOrder(obj, sorted);
   const names = keyNames(obj, keys);
   for (let i = 0; i < keys.length; i++) {
@@ -1637,7 +1798,7 @@ function emitObject(obj: SynxObject, indent: number, out: string[], step: number
 }
 
 /** A field of a SYNXL record written as a block entry (§14.3), under its field name. */
-function emitBlockEntry(key: string, value: SynxValue, indent: number, out: string[], step: number): void {
+function emitBlockEntry(key: string, value: SynxValue, indent: number, out: Lines, step: number): void {
   emitNamedEntry(key, value, indent, out, step, 0, false);
 }
 
@@ -1650,9 +1811,9 @@ function emitBlockEntry(key: string, value: SynxValue, indent: number, out: stri
  * writes a document it has no order for.
  */
 export function writeSynxBody(obj: SynxObject, step = 2, sorted = false): string {
-  const out: string[] = [];
+  const out = new TextSink();
   emitObject(obj, 0, out, step, 0, sorted);
-  return out.length ? out.join('\n') + '\n' : '';
+  return out.take();
 }
 
 // ─── Declared writer ──────────────────────────────────────
@@ -1685,7 +1846,7 @@ function declaredHeader(name: string, meta: SynxMeta | undefined): string {
   return header;
 }
 
-function emitDeclaredObject(obj: SynxObject, indent: number, out: string[], depth: number): void {
+function emitDeclaredObject(obj: SynxObject, indent: number, out: Lines, depth: number): void {
   if (depth > MAX_WRITE_DEPTH) return;
   const metaMap = metaMapOf(obj);
   const keys = keysOf(obj);
@@ -1697,7 +1858,7 @@ function emitDeclaredObject(obj: SynxObject, indent: number, out: string[], dept
 }
 
 function emitDeclaredEntry(
-  name: string, meta: SynxMeta | undefined, value: SynxValue, indent: number, out: string[], depth: number,
+  name: string, meta: SynxMeta | undefined, value: SynxValue, indent: number, out: Lines, depth: number,
 ): void {
   if (depth > MAX_WRITE_DEPTH) return;
   const header = declaredHeader(name, meta);
@@ -1738,10 +1899,13 @@ function emitDeclaredEntry(
   }
   if (emptyList) {
     // A bare key is an empty list when the next line is a `- ` line that no
-    // open list takes (§8.5.2) — at the root no list is open. Deeper down an
-    // outer list could take it, so there the key stays a group.
+    // open list takes (§8.5.2). A list takes a dash that stands deeper than
+    // its key, so one at the start of a line is taken by none and closes none,
+    // however deep the key is. Inside a list item nothing is added and the key
+    // stays a group, as in synx-core: readers up to 3.8.0 drop the items that
+    // follow such a line.
     out.push(pad + name);
-    if (indent === 0) out.push('- _');
+    if (itemsOpen === 0) out.push('- _');
     return;
   }
   if (Array.isArray(value) || isGroup(value)) emitDeclaredBody(name, undefined, NO_ARGS, value, indent, out, depth);
@@ -1773,7 +1937,7 @@ function declarationReadsBack(chunk: string, name: string, value: SynxValue): bo
 /** The lines of one declared entry, its key line starting with `header`. */
 function emitDeclaredBody(
   header: string, meta: SynxMeta | undefined, args: readonly string[], value: SynxValue,
-  indent: number, out: string[], depth: number,
+  indent: number, out: Lines, depth: number,
 ): void {
   const pad = ' '.repeat(indent);
   if (Array.isArray(value) || isGroup(value)) {
@@ -1784,7 +1948,13 @@ function emitDeclaredBody(
       for (let i = 0; i < value.length; i++) {
         const item = value[i];
         if (isGroup(item)) emitDeclaredItem(item, indent + 2, out, depth + 1);
-        else emitListItem(item, indent + 2, out, 2, depth + 1, false);
+        else if (typeof item === 'string' && itemMetaOf(value)?.has(i) !== true
+          && synxScalarText(item) === item && secretItem(item, 0, item.length) !== null) {
+          // An item that reads `token:secret x` and has no declaration stood
+          // in quotes; without them the reader hides it.
+          const quote = item.indexOf('"') === -1 || item.indexOf("'") !== -1 ? '"' : "'";
+          out.push(`${' '.repeat(indent + 2)}- ${quote}${item}${quote}`);
+        } else emitListItem(item, indent + 2, out, 2, depth + 1, false);
       }
     } else {
       emitDeclaredObject(value, indent + 2, out, depth + 1);
@@ -1811,7 +1981,19 @@ function emitDeclaredBody(
  * One list item that is an object: the first key rides the `- ` line, as it
  * did in the source, and the rest follow in order.
  */
-function emitDeclaredItem(fields: SynxObject, indent: number, out: string[], depth: number): void {
+function emitDeclaredItem(fields: SynxObject, indent: number, out: Lines, depth: number): void {
+  itemsOpen++;
+  try {
+    emitItemEntries(fields, indent, out, depth);
+  } finally {
+    itemsOpen--;
+  }
+}
+
+/** How many list items the declared writer is inside of. */
+let itemsOpen = 0;
+
+function emitItemEntries(fields: SynxObject, indent: number, out: Lines, depth: number): void {
   if (depth > MAX_WRITE_DEPTH) return;
   const pad = ' '.repeat(indent);
   const keys = keysOf(fields);
@@ -1858,9 +2040,9 @@ function emitDeclaredItem(fields: SynxObject, indent: number, out: string[], dep
  * order its markers resolve in. Used by `Synx.decompile`.
  */
 export function writeSynxDeclared(root: SynxObject): string {
-  const out: string[] = [];
+  const out = new TextSink();
   emitDeclaredObject(root, 0, out, 0);
-  return out.length ? out.join('\n') + '\n' : '';
+  return out.take();
 }
 
 /** A group of records sharing one field list, as emitted by the writer. */
@@ -1882,7 +2064,104 @@ function synthesizeFields(records: readonly SynxObject[]): SynxlField[] {
   return names.map<SynxlField>(name => ({ name, block: false, decl: name }));
 }
 
-function emitGroup(group: WriteGroup, out: string[], step: number): void {
+/** Why a field list would not be read back as it is — `validate_writable_fields` in synx-core. */
+function assertWritableFields(fields: readonly SynxlField[]): void {
+  const refuse = (message: string): never => hardError('Unwritable', `cannot write these records: ${message}`, 1);
+  if (fields.length > MAX_SYNXL_FIELDS) {
+    refuse(`the field list declares ${fields.length} fields, over the ${MAX_SYNXL_FIELDS} limit (§13)`);
+  }
+  const seen = new Set<string>();
+  for (const f of fields) {
+    // safety: names come from the keys of the caller's data and were written as
+    // they are — `a;b` became two columns, a line break two records.
+    const name = f.name;
+    if (typeof name !== 'string' || name === '') refuse('a field name is empty (§5.1.1)');
+    if (utf8Length(name) > MAX_SYNXL_FIELD_NAME_BYTES) {
+      refuse(`a field name is over the ${MAX_SYNXL_FIELD_NAME_BYTES} byte limit (§13)`);
+    }
+    for (let i = 0; i < name.length; i++) {
+      const c = name.charCodeAt(i);
+      if (c === 59 || c === 91 || c === 40 || c === 58 || isUnicodeSpace(c)) {
+        refuse(`field name ${JSON.stringify(truncateUtf8(name, 48))} holds a character §5.1.1 excludes`);
+      }
+    }
+    if (seen.has(name)) refuse(`field name "${truncateUtf8(name, 48)}" is declared twice (§5.1.4)`);
+    seen.add(name);
+    // A declaration goes into the `!fields` line as text, so it has to read
+    // back as this field. One that is only the name does.
+    const decl = f.decl;
+    if (decl === name && !f.block && fieldType(f) === undefined) continue;
+    const back = typeof decl === 'string' && !/[;\r\n]/.test(decl) ? parseFieldDecl(decl, 1) : undefined;
+    if (back === undefined || back.name !== name || back.block !== f.block || fieldType(back) !== fieldType(f)) {
+      refuse(`the declaration of field "${truncateUtf8(name, 48)}" does not read back as that field`);
+    }
+  }
+}
+
+/** The declaration of a column promoted to `[block]`: the type goes, the other constraints stay. */
+function promotedDecl(f: SynxlField): string {
+  const c = f.constraints;
+  const parts: string[] = [];
+  if (c?.required) parts.push('required');
+  if (c?.readonly) parts.push('readonly');
+  if (c?.min !== undefined) parts.push(`min:${boundText(c.min)}`);
+  if (c?.max !== undefined) parts.push(`max:${boundText(c.max)}`);
+  if (c?.pattern !== undefined) parts.push(`pattern:${c.pattern}`);
+  if (c?.enum !== undefined) parts.push(`enum:${c.enum.join('|')}`);
+  parts.push('block');
+  return `${f.name}[${parts.join(', ')}]`;
+}
+
+/**
+ * Why a block value has no rendering — `unwritable_in_block` in synx-core: a
+ * key that is not read back, a list directly in a list, a list item with a
+ * line break. Written anyway, each reads back as something else.
+ */
+function unwritableInBlock(value: SynxValue, depth: number): string | null {
+  if (depth > MAX_WRITE_DEPTH) return null;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
+      if (Array.isArray(item)) return 'a list holds a list directly';
+      if (typeof item === 'string') {
+        // Only an `LF` ends a line (§3.2): `- a\rb` is one item, and was
+        // refused though a document had held it.
+        if (item.indexOf('\n') !== -1) return 'a list item contains a line break';
+        continue;
+      }
+      // An item is an object by the lines under its dash; a dash alone is no
+      // item, and `[{}, 1]` came back as `[1]`.
+      if (isGroup(item) && Object.keys(item).length === 0) return 'a list holds an empty object';
+      const why = unwritableInBlock(item, depth + 1);
+      if (why !== null) return why;
+      // spec: a key without a value is a list when the next line is a `- `
+      // line, wherever that line stands (§8.5.2): `[{"b": {}}, 1]` came back
+      // with a list for `b`.
+      if (i + 1 < value.length && itemEndsOpen(item, depth + 1)) {
+        return 'a list item ends with an empty group and another item follows';
+      }
+    }
+    return null;
+  }
+  if (!isGroup(value)) return null;
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i++) {
+    // §9.4 — inside a block a `!…` line is dropped.
+    if (!keyReadsBack(keys[i]) || keys[i].startsWith('!')) return 'a key would not read back as the same key';
+    const why = unwritableInBlock(value[keys[i]], depth + 1);
+    if (why !== null) return why;
+  }
+  return null;
+}
+
+/** What a record holds under a field name; a member every object has is not a field. */
+function cellOf(record: SynxObject, name: string): SynxValue {
+  if (name in Object.prototype && !Object.prototype.hasOwnProperty.call(record, name)) return null;
+  return record[name] ?? null;
+}
+
+function emitGroup(group: WriteGroup, out: Lines, step: number): void {
+  assertWritableFields(group.fields);
   // §14.3 — a field whose value cannot live inline in *any* record must be a
   // block field for the whole group; inline arity is a per-group constant.
   const blockNames = new Set<string>();
@@ -1891,33 +2170,65 @@ function emitGroup(group: WriteGroup, out: string[], step: number): void {
   // it was computed twice, once to decide promotion and once to write.
   const types = group.fields.map(fieldType);
   const texts: (string | null)[][] = [];
+  const bare = new Set<number>(); // columns with a text that only its line can vouch for
   for (const rec of group.records) {
     const row: (string | null)[] = [];
     for (let i = 0; i < group.fields.length; i++) {
       const f = group.fields[i];
       if (blockNames.has(f.name)) { row.push(null); continue; }
-      const t = inlineText(rec[f.name] ?? null, types[i]);
-      if (t === null) blockNames.add(f.name);
-      row.push(t);
+      const value = cellOf(rec, f.name);
+      const t = typeTakes(value, types[i]) ? inlineText(value, types[i]) : null;
+      if (t !== null) { row.push(t); continue; }
+      if (typeof value === 'string' && mayStandBare(value, types[i])) { bare.add(i); row.push(value); continue; }
+      blockNames.add(f.name);
+      row.push(null);
     }
     texts.push(row);
   }
 
+  if (bare.size > 0) {
+    // §14.3 — such a column is promoted, unless a block would lose part of a
+    // value (§14.1): then it stays on the line if every line reads back so,
+    // with the other such columns in blocks or, failing that, beside it.
+    const open = [...bare].map(i => group.fields[i].name).filter(name => !blockNames.has(name));
+    const kept = open.filter(name => !group.records.every(rec => blockKeeps(cellOf(rec, name))));
+    const promoted = open.filter(name => !kept.includes(name));
+    const readsBack = (moved: readonly string[]): boolean => {
+      const inline = group.fields.map((_, i) => i).filter(i => !blockNames.has(group.fields[i].name) && !moved.includes(group.fields[i].name));
+      return group.records.every((rec, r) => {
+        if (plainlyReadsBack(texts[r], inline, rec, group.fields)) return true;
+        const values = inline.map(i => cellOf(rec, group.fields[i].name));
+        return values.every(v => v === null) || lineReadsBack(inline.map(i => texts[r][i] ?? ''), values);
+      });
+    };
+    const moved = kept.length === 0 || readsBack(promoted) ? promoted : readsBack([]) ? [] : open;
+    for (const name of moved) blockNames.add(name);
+  }
+
   if (blockNames.size === group.fields.length) {
-    // §5.3.4 forbids a zero-arity field list, and §7.4 offers no escapes, so a
-    // single-field group whose only value needs promotion has no valid
-    // rendering. Fail loudly rather than emit a document that cannot be read.
-    hardError(
-      'ZeroArityFieldList',
-      'cannot write these records: every field must be promoted to [block], which would leave inline arity 0 — add an inline field (an id) to the record shape',
-      1,
-    );
+    // §5.3.4 forbids a zero-arity field list, so one column has to stay inline:
+    // the first whose every text is read back when it is alone on the line.
+    // §7.4 offers no escapes, so there may be none. Fail loudly then rather
+    // than emit a document that cannot be read.
+    const alone = group.fields.findIndex((f, i) => !f.block && group.records.every((rec, r) => {
+      const text = texts[r][i];
+      const value = cellOf(rec, f.name);
+      return value === null || (text !== null && lineReadsBack([text], [value]));
+    }));
+    if (alone === -1) {
+      hardError(
+        'ZeroArityFieldList',
+        'cannot write these records: every field must be promoted to [block], which would leave inline arity 0 — add an inline field (an id) to the record shape',
+        1,
+      );
+    }
+    blockNames.delete(group.fields[alone].name);
   }
 
   const decls = group.fields.map(f => {
     if (!blockNames.has(f.name)) return f.decl;
     if (f.block) return f.decl;
-    return `${f.name}[block]`; // promoted: `block` cannot be combined with a type
+    return promotedDecl(f);
   });
   out.push(`!fields ${decls.join('; ')}`);
 
@@ -1936,15 +2247,18 @@ function emitGroup(group: WriteGroup, out: string[], step: number): void {
     // form, exactly `;`, which the reader recognizes at any arity without
     // diagnostics. Emitting empty parts instead would give a blank line at
     // arity 1, and §3.5 makes blank lines invisible.
-    const line = parts.every(t => t === '')
-      ? ';'
-      : trimTrailingSpacesTabs(parts.join('; '));
-    out.push(line);
+    out.push(parts.every(t => t === '') ? ';' : recordLine(parts));
 
     for (const f of group.fields) {
       if (!blockNames.has(f.name)) continue;
-      const v = rec[f.name];
-      if (v === null || v === undefined) continue; // §9.2 — absent block is null
+      const v = cellOf(rec, f.name);
+      if (v === null) continue; // §9.2 — absent block is null
+      // §9.1 — the field name opens the block, so it has to be a key.
+      const why = unwritableInBlock(v, 0)
+        ?? (keyReadsBack(f.name) && !f.name.startsWith('!') ? null : 'its name is not a key a block can open with');
+      if (why !== null) {
+        hardError('Unwritable', `cannot write these records: field "${truncateUtf8(f.name, 48)}": ${why} (§14.3)`, 1);
+      }
       emitBlockEntry(f.name, v, step, out, step);
     }
   }
@@ -1966,27 +2280,38 @@ export function writeSynxl(
   options: SynxlWriteOptions = {},
 ): string {
   const step = options.indent ?? 2;
-  const out: string[] = [`!synxl ${SYNXL_VERSION}`];
+  const out = new TextSink();
+  out.push(`!synxl ${SYNXL_VERSION}`);
 
   if (Array.isArray(input)) {
-    const records = input as readonly SynxObject[];
-    emitGroup({ fields: synthesizeFields(records), records: [...records] }, out, step);
-    return out.join('\n') + '\n';
+    const records = (input as readonly unknown[]).map(r => (isGroup(r) ? r : {}));
+    emitGroup({ fields: synthesizeFields(records), records }, out, step);
+    return out.take();
   }
 
   const doc = input as SynxlDocument;
   if (doc === null || typeof doc !== 'object' || !Array.isArray(doc.records) || !Array.isArray(doc.fieldLists)) {
     throw new SynxError('INPUT_ERR: writeSynxl expects a parsed document or an array of records');
   }
-  const byList = new Map<SynxlFieldList, SynxObject[]>();
-  for (const fl of doc.fieldLists) byList.set(fl, []);
-  for (const r of doc.records) {
-    const bucket = byList.get(r.fields);
-    if (bucket) bucket.push(r.values);
-    else byList.set(r.fields, [r.values]);
+  // One `!fields` line per run of records that share a field list (§4.2), in
+  // the order of the records: gathered by list, records changed places when two
+  // lists took turns.
+  const all = doc.records;
+  if (all.length === 0) {
+    // A document still declares its schema when it has no rows.
+    if (doc.fieldLists.length > 0) emitGroup({ fields: doc.fieldLists[0].fields, records: [] }, out, step);
   }
-  for (const [fl, records] of byList) {
-    emitGroup({ fields: fl.fields, records }, out, step);
+  for (let start = 0, end = 0; start < all.length; start = end) {
+    const list = all[start].fields;
+    while (end < all.length && all[end].fields === list) end++;
+    const records: SynxObject[] = [];
+    // spec: what is not an object is written as an all-null record, as for an
+    // array above and as in synx-core. It left as a `TypeError`.
+    for (let i = start; i < end; i++) {
+      const values: unknown = all[i].values;
+      records.push(isGroup(values) ? values : {});
+    }
+    emitGroup({ fields: list.fields, records }, out, step);
   }
-  return out.join('\n') + '\n';
+  return out.take();
 }

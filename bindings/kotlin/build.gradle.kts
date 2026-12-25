@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "com.aperturesyndicate"
-version = "3.7.1"
+version = "3.8.2"
 
 repositories {
     mavenCentral()

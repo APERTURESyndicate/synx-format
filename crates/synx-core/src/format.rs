@@ -141,9 +141,8 @@ fn declared_mode(lines: &[Line<'_>]) -> Mode {
     for line in lines.iter().filter(|l| l.kind == LineKind::Directive) {
         if line.text == "!active" {
             mode = Mode::Active;
-        } else if line.text.starts_with("#!mode:") {
-            let declared = line.text.splitn(2, ':').nth(1).unwrap_or("static").trim();
-            mode = if declared == "active" { Mode::Active } else { Mode::Static };
+        } else if let Some(declared) = line.text.strip_prefix("#!mode:") {
+            mode = if declared.trim() == "active" { Mode::Active } else { Mode::Static };
         }
     }
     mode
@@ -164,7 +163,7 @@ fn build<'a>(lines: &[Line<'a>]) -> Vec<Node<'a>> {
         }
         let indent = line.indent;
         let next = lines.get(n + 1);
-        let next_is_item = next.map_or(false, |nx| nx.text.starts_with("- "));
+        let next_is_item = next.is_some_and(|nx| nx.text.starts_with("- "));
         if line.kind == LineKind::Item {
             let mut accepting = lists.len();
             while accepting > 0 && indent < lists[accepting - 1].0 {
@@ -183,7 +182,7 @@ fn build<'a>(lines: &[Line<'a>]) -> Vec<Node<'a>> {
             let id = nodes.len();
             nodes.push(Node { header: line.text, children: Vec::new(), items: Vec::new(), line: usize::MAX });
             nodes[list_node].items.push(id);
-            let nested = next.map_or(false, |nx| nx.indent > indent) && !next_is_item;
+            let nested = next.is_some_and(|nx| nx.indent > indent) && !next_is_item;
             if nested && stack.len() < parser::MAX_PARSE_NESTING_DEPTH {
                 stack.push(Frame { indent, node: id, is_item: true });
             }
@@ -191,7 +190,7 @@ fn build<'a>(lines: &[Line<'a>]) -> Vec<Node<'a>> {
         }
 
         let mut closed = false;
-        while lists.last().map_or(false, |l| indent <= l.0) {
+        while lists.last().is_some_and(|l| indent <= l.0) {
             lists.pop();
             closed = true;
         }

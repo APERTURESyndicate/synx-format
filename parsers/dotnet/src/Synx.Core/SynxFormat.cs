@@ -82,18 +82,47 @@ public static class SynxFormat
         return SynxBinary.Compile(result, resolved);
     }
 
-    /// <summary>Decompile a <c>.synxb</c> binary back to SYNX text.</summary>
+    /// <summary>
+    /// Decompile a <c>.synxb</c> binary back to SYNX text. A resolved file is written as the
+    /// static document it now is.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The file is damaged, or its root is not an object.</exception>
     public static string Decompile(byte[] data)
     {
         var result = SynxBinary.Decompile(data);
+        // safety: the compiler writes no other root. A root that was a string came back as
+        // that string — a document of its author's choosing, `!active` and `!include` lines
+        // included.
+        if (result.Root is not SynxValue.Obj)
+            throw new InvalidDataException("the root of this .synxb file is not an object; it has no text form");
         var sb = new System.Text.StringBuilder();
         if (result.Tool) sb.Append("!tool\n");
         if (result.Schema) sb.Append("!schema\n");
         if (result.Llm) sb.Append("!llm\n");
-        if (result.Mode == SynxMode.Active) sb.Append("!active\n");
+        // Resolved values are final: `!active` would interpolate their braces again.
+        // safety: a declaration stands on the line of its key, and its texts are the file's
+        // author's. A marker with a newline in it wrote lines of its own.
+        if (result.Metadata.Values.SelectMany(keys => keys.Values).Any(meta => meta.Texts().Any(t => t.Contains('\n'))))
+            throw new InvalidDataException("a declaration of this .synxb file has no text form");
+        var resolved = SynxBinary.IsResolved(data);
+        if (result.Mode == SynxMode.Active && !resolved) sb.Append("!active\n");
         if (result.Locked) sb.Append("!lock\n");
+        foreach (var inc in result.Includes)
+            sb.Append("!include ").Append(inc.Path).Append(' ').Append(inc.Alias).Append('\n');
+        // safety: a path and an alias are strings of the file's author. A newline in one
+        // started a line of its own, in the text of a file flagged static.
+        if (result.Includes.Count > 0
+            && !SynxParserCore.Parse(sb.ToString()).Includes.Select(i => (i.Path, i.Alias))
+                .SequenceEqual(result.Includes.Select(i => (i.Path, i.Alias))))
+            throw new InvalidDataException("an !include line of this .synxb file has no text form");
         if (sb.Length > 0) sb.Append('\n');
-        sb.Append(Stringify(result.Root));
+        // An unresolved active document goes through the declared writer even without
+        // declarations: the plain one writes an empty list as `key:join`, a marker the next
+        // resolve would apply.
+        var root = ((SynxValue.Obj)result.Root).Map;
+        sb.Append(result.Metadata.Count == 0 && (result.Mode != SynxMode.Active || resolved)
+            ? SynxStringify.Serialize(result.Root, 0)
+            : SynxStringify.SerializeDeclared(root, result.Metadata));
         return sb.ToString();
     }
 

@@ -2,7 +2,7 @@
 
 # Fuzzing synx-core
 
-Three fuzz targets exercise the parser, binary codec, and formatter with arbitrary inputs.
+Four fuzz targets exercise the parser, binary codec, formatter and SYNXL reader and writer with arbitrary inputs.
 
 ## Prerequisites
 
@@ -32,6 +32,7 @@ Requires nightly Rust (`cargo +nightly`).
 | `fuzz_parse` | `parse`, `to_json`, `stringify`, `resolve`, `reshape_tool_output` |
 | `fuzz_compile` | `compile`, `decompile`, `is_synxb`, round-trip fidelity |
 | `fuzz_format` | `format`, `safe_calc` |
+| `fuzz_synxl` | `parse_lines`, the streaming reader, the writer and its round trip |
 
 ## Running
 
@@ -44,8 +45,8 @@ cargo +nightly fuzz run fuzz_parse -- -max_total_time=30
 # Long run (1 hour)
 cargo +nightly fuzz run fuzz_parse -- -max_total_time=3600
 
-# All three targets
-for t in fuzz_parse fuzz_compile fuzz_format; do
+# All four targets
+for t in fuzz_parse fuzz_compile fuzz_format fuzz_synxl; do
   cargo +nightly fuzz run $t -- -max_total_time=60
 done
 ```

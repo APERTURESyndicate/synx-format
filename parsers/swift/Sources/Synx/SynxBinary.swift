@@ -26,7 +26,7 @@ public enum SynxBinary {
     fileprivate static let flagActive: UInt8 = 0x01
     fileprivate static let flagLocked: UInt8 = 0x02
     fileprivate static let flagHasMeta: UInt8 = 0x04
-    fileprivate static let flagResolved: UInt8 = 0x08
+    static let flagResolved: UInt8 = 0x08
     fileprivate static let flagTool: UInt8 = 0x10
     fileprivate static let flagSchema: UInt8 = 0x20
     fileprivate static let flagLlm: UInt8 = 0x40
@@ -90,7 +90,7 @@ public enum SynxBinary {
         var f: UInt8 = 0
         if r.mode == .active { f |= flagActive }
         if r.locked { f |= flagLocked }
-        if !resolved && !r.metadata.isEmpty { f |= flagHasMeta }
+        if hasMetaSection(r, resolved: resolved) { f |= flagHasMeta }
         if resolved { f |= flagResolved }
         if r.tool { f |= flagTool }
         if r.schema { f |= flagSchema }
@@ -98,10 +98,18 @@ public enum SynxBinary {
         return f
     }
 
+    /// What is resolved after it is read back needs its `!include` lines and
+    /// its order whether or not a key of its own has a marker: `{name:base}`
+    /// was left as text, and `a {b}` / `b {c}` / `c 1`, sorted differently, came
+    /// to something else.
+    static func hasMetaSection(_ r: SynxParseResult, resolved: Bool) -> Bool {
+        !resolved && (!r.metadata.isEmpty || (r.mode == .active && !r.includes.isEmpty))
+    }
+
     static func encodePayload(_ result: SynxParseResult, resolved: Bool) -> [UInt8] {
         var table = StringTable()
         table.collect(result.root)
-        let hasMeta = !resolved && !result.metadata.isEmpty
+        let hasMeta = hasMetaSection(result, resolved: resolved)
         if hasMeta {
             table.collect(result.metadata)
             for inc in result.includes {
@@ -113,7 +121,7 @@ public enum SynxBinary {
         var out: [UInt8] = []
         out.reserveCapacity(1024)
         table.encode(&out)
-        encodeValue(result.root, table, &out)
+        encodeValue(result.root, table, &out, inOrder: hasMeta || (!resolved && result.mode == .active))
         if hasMeta {
             encodeMetadata(result.metadata, table, &out)
             varint(UInt64(result.includes.count), &out)
@@ -240,7 +248,7 @@ private func f64LE(_ f: Double, _ out: inout [UInt8]) {
     }
 }
 
-private func encodeValue(_ v: SynxValue, _ t: StringTable, _ out: inout [UInt8]) {
+private func encodeValue(_ v: SynxValue, _ t: StringTable, _ out: inout [UInt8], inOrder: Bool) {
     switch v {
     case .null: out.append(SynxBinary.tagNull)
     case .bool(let b): out.append(b ? SynxBinary.tagTrue : SynxBinary.tagFalse)
@@ -259,14 +267,14 @@ private func encodeValue(_ v: SynxValue, _ t: StringTable, _ out: inout [UInt8])
     case .array(let a):
         out.append(SynxBinary.tagArray)
         varint(UInt64(a.count), &out)
-        for item in a { encodeValue(item, t, &out) }
+        for item in a { encodeValue(item, t, &out, inOrder: inOrder) }
     case .object(let map):
         out.append(SynxBinary.tagObject)
-        let entries = SynxStringify.sortedEntries(map)
+        let entries = inOrder ? map.entries : SynxStringify.sortedEntries(map)
         varint(UInt64(entries.count), &out)
         for e in entries {
             varint(UInt64(t.index(e.key)), &out)
-            encodeValue(e.value, t, &out)
+            encodeValue(e.value, t, &out, inOrder: inOrder)
         }
     }
 }

@@ -6,7 +6,7 @@ SYNX is a line-oriented, indented text format (not JSON/YAML). It is optimized f
 ## Directives (top of file, optional)
 Use at most one flow per file unless combining is documented:
 - !active — enable marker resolution (:calc, :env, :ref, :alias, …)
-- !lock — preserve key order / structure hints (metadata)
+- !lock — mark the document read-only (metadata)
 - !tool — file describes an LLM tool call or schema
 - !schema — with !tool, declare multiple tools
 - !include path [alias] — include another .synx (resolved in engine)
@@ -15,7 +15,7 @@ Use at most one flow per file unless combining is documented:
 ## Document shape
 - One key per line: `key value` or `key` then nested lines with +2 spaces
 - Lists: lines under a key start with `- item`
-- Block text: `key |` then indented continuation lines
+- Block text: `key |` then indented continuation lines (trimmed); `key |+` keeps relative indentation (3.7)
 - Comments: `# line`, `// line`, block toggle `###`
 - Type cast (static): `zip(string) 90210`
 - Constraints (with !active metadata): `name[required,min:3,max:30] Alice`
@@ -49,4 +49,4 @@ Before finalizing, mentally check:
 - Every line is either directive, comment, list item, block continuation, or `key …`
 - No bare `{` unless inside a string value; `{placeholders}` are for template strings after resolution
 
-Full normative spec: docs/spec/SPECIFICATION_EN.md (repository root).
+Full normative spec: docs/spec/SYNX-3.6-NORMATIVE.md and docs/spec/SYNX-3.7-NORMATIVE.md (repository root).

@@ -68,4 +68,4 @@ bindings/mojo/
 
 ## Conformance
 
-Behavior is defined by **`synx-core` 3.6.x** and **`tests/conformance/`** — Mojo code only forwards strings to Python.
+Behavior is defined by **`synx-core`** and **`tests/conformance/`** — Mojo code only forwards strings to Python.

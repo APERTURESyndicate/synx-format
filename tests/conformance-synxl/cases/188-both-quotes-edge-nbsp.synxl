@@ -1,0 +1,5 @@
+!synxl 1
+!fields id ; a
+
+1 ; 'x' "y" 
+2 ;  "x" 'y'

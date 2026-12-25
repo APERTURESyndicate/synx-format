@@ -20,7 +20,7 @@
  */
 
 import type { SynxObject, SynxValue, SynxParseResult, SynxMeta, SynxMetaMap, SynxConstraints, SynxInclude, SynxMode } from './types';
-import { keysOf, metaMapOf, setMetaMap, newMetaMap, metaOrderOf, setKeyOrder, isIndexKey, utf8Length, SynxError } from './parser';
+import { keysOf, metaMapOf, setMetaMap, newMetaMap, metaOrderOf, itemMetaOf, setItemMeta, setKeyOrder, isIndexKey, utf8Length, SynxError } from './parser';
 import { compareUnicodeScalar } from './json';
 import { SynxSecret } from './engine';
 
@@ -249,6 +249,23 @@ function keySegment(key: string): string {
   return out;
 }
 
+/**
+ * Whether a string the declared writer puts on a key line — a marker, an
+ * argument, a type hint, a constraint's type, pattern or choice — holds a line
+ * break, which would start a line of its own.
+ */
+export function declarationBreaksLine(root: SynxObject): boolean {
+  const breaks = (text: string | undefined): boolean => text !== undefined && text.indexOf('\n') !== -1;
+  for (const { map } of metadataTable(root)) {
+    for (const meta of map.values()) {
+      const c = meta.constraints;
+      if (meta.markers.some(breaks) || meta.args?.some(breaks) || breaks(meta.typeHint)
+        || breaks(c?.type) || breaks(c?.pattern) || c?.enum?.some(breaks)) return true;
+    }
+  }
+  return false;
+}
+
 /** The declarations of every object of a tree, by path, in the order the parser filed them. */
 function metadataTable(root: SynxObject): MetaEntry[] {
   const table: MetaEntry[] = [];
@@ -268,8 +285,11 @@ function collectMeta(obj: SynxObject, path: string, table: MetaEntry[], depth: n
     if (child === null || typeof child !== 'object' || child instanceof SynxSecret) continue;
     const childPath = path === '' ? keySegment(keys[i]) : `${path}.${keySegment(keys[i])}`;
     if (Array.isArray(child)) {
+      const records = itemMetaOf(child);
       for (let j = 0; j < child.length; j++) {
         const item = child[j];
+        const record = typeof item === 'string' ? records?.get(j) : undefined;
+        if (record !== undefined) table.push({ path: `${childPath}.#${j}`, map: record, order: metaOrderOf(record) });
         if (item !== null && typeof item === 'object' && !Array.isArray(item) && !(item instanceof SynxSecret)) {
           collectMeta(item as SynxObject, `${childPath}.#${j}`, table, depth + 1);
         }
@@ -391,7 +411,12 @@ export function compileSynxb(result: SynxParseResult, resolved: boolean): Uint8A
   st.collectValue(result.root);
   const table = resolved ? [] : metadataTable(result.root);
   const includes = result.includes ?? [];
-  const hasMeta = table.length > 0;
+  // What is resolved after it is read back needs its `!include` lines and its
+  // order whether or not a key of its own has a marker: `{name:base}` was left
+  // as text, and `a {b}` / `b {c}` / `c 1`, sorted differently, came to
+  // something else.
+  const unresolved = !resolved && result.mode === 'active';
+  const hasMeta = table.length > 0 || (unresolved && includes.length > 0);
   if (hasMeta) {
     st.collectMetadata(table);
     for (const inc of includes) {
@@ -405,7 +430,7 @@ export function compileSynxb(result: SynxParseResult, resolved: boolean): Uint8A
   const encoder = new (TextEncoder as any)() as { encodeInto(source: string, destination: Uint8Array): unknown };
   out.varint(st.strings.length);
   for (const s of st.strings) out.text(s, encoder);
-  encodeValue(out, result.root, st, hasMeta);
+  encodeValue(out, result.root, st, hasMeta || unresolved);
   if (hasMeta) {
     out.varint(table.length);
     for (const entry of table) {
@@ -478,6 +503,13 @@ class Reader {
   /** The string table, and the UTF-8 size of each string for the budget. */
   private strings: string[] = [];
   private sizes: number[] = [];
+
+  /**
+   * perf: one instance of each list that holds nothing but `null` or a
+   * boolean, or nothing at all. A 4.6 KB file spells 1.5 million of them
+   * (B-038.5). Nothing writes into a decoded tree.
+   */
+  private readonly plainLists = new Map<SynxValue | undefined, SynxValue[]>();
 
   constructor(readonly data: Uint8Array) {
     this.view = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -618,6 +650,11 @@ class Reader {
       case TAG_ARRAY: {
         const count = this.varint();
         this.reserve(count, 1, ARRAY_SLOT_COST);
+        if (count === 0) return this.plainList(undefined);
+        if (count === 1) {
+          const only = this.value(depth + 1);
+          return only === null || typeof only === 'boolean' ? this.plainList(only) : [only];
+        }
         const arr = new Array<SynxValue>(count);
         for (let i = 0; i < count; i++) arr[i] = this.value(depth + 1);
         return arr;
@@ -648,6 +685,12 @@ class Reader {
       case TAG_SECRET: return new SynxSecret(this.text(this.index())) as unknown as SynxValue;
       default: return refuse(`unknown type tag: 0x${tag.toString(16).padStart(2, '0')}`);
     }
+  }
+
+  private plainList(only: null | boolean | undefined): SynxValue[] {
+    let list = this.plainLists.get(only);
+    if (list === undefined) this.plainLists.set(only, list = only === undefined ? [] : [only]);
+    return list;
   }
 
   private constraints(): SynxConstraints {
@@ -724,6 +767,10 @@ function attachMetadata(obj: SynxObject, path: string, table: Map<string, SynxMe
     if (Array.isArray(child)) {
       for (let j = 0; j < child.length; j++) {
         const item = child[j];
+        if (typeof item === 'string') {
+          const record = table.get(`${childPath}.#${j}`);
+          if (record !== undefined && record.size > 0) setItemMeta(child, j, record);
+        }
         if (item !== null && typeof item === 'object' && !Array.isArray(item) && !(item instanceof SynxSecret)) {
           attachMetadata(item as SynxObject, `${childPath}.#${j}`, table);
         }

@@ -99,10 +99,26 @@ public:
         if (pr.tool)            out += "!tool\n";
         if (pr.schema)          out += "!schema\n";
         if (pr.llm)             out += "!llm\n";
-        if (pr.mode == Mode::Active) out += "!active\n";
+        // Resolved values are final (flag bit 3): `!active` would interpolate
+        // their braces and run their markers again.
+        if (pr.mode == Mode::Active && (bytes[6] & 0x08) == 0) out += "!active\n";
         if (pr.locked)          out += "!lock\n";
+        for (const IncludeDirective& inc : pr.includes) out += "!include " + inc.path + " " + inc.alias + "\n";
+        // safety: a path and an alias are strings of the file's author. A line
+        // break in one started a line of its own — `!active`, a key with a
+        // marker — in the text of a file flagged static.
+        if (!pr.includes.empty()) {
+            const std::vector<IncludeDirective> read = ::synx::parse(out).includes;
+            bool same = read.size() == pr.includes.size();
+            for (size_t i = 0; same && i < read.size(); ++i) {
+                same = read[i].path == pr.includes[i].path && read[i].alias == pr.includes[i].alias;
+            }
+            if (!same) return Result<std::string>::from_error("an !include line of this .synxb file has no text form");
+        }
         if (!out.empty())       out += "\n";
-        out += ::synx::stringify(pr.root);
+        // A document still to be resolved is read in the order of its keys.
+        const bool in_order = pr.mode == Mode::Active && (bytes[6] & 0x08) == 0;
+        out += in_order ? ::synx::stringify_in_order(pr.root) : ::synx::stringify(pr.root);
         return Result<std::string>(std::move(out));
     }
 

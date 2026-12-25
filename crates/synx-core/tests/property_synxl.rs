@@ -146,7 +146,7 @@ fn generate(rng: &mut Rng) -> String {
             doc.push_str(&line.join(" ; "));
             doc.push('\n');
             for _ in 0..rng.below(5) {
-                doc.push_str(*rng.pick(BLOCK_LINES));
+                doc.push_str(rng.pick::<&str>(BLOCK_LINES));
                 doc.push('\n');
             }
         }
@@ -235,7 +235,7 @@ fn check(doc_text: &str) -> Result<(), String> {
 
 #[test]
 fn synxl_invariants_hold_over_generated_documents() {
-    const SEEDS: [u64; 4] = [0x5117_1, 20260822, 1, u64::MAX / 3];
+    const SEEDS: [u64; 4] = [0x51171, 20260822, 1, u64::MAX / 3];
     const PER_SEED: usize = 2_000;
 
     let mut failures: Vec<String> = Vec::new();
@@ -355,4 +355,49 @@ fn pathological_documents_stay_linear() {
         large <= (small + 5) * 16,
         "the splitter looks superlinear: 25k parts took {small} ms, 100k took {large} ms"
     );
+}
+
+/// A value built by a program is written so that it reads back, or refused
+/// (§14.3) — never written as something else.
+///
+/// ` #` is left out: with whitespace at an edge as well, a block field has no
+/// form for it.
+#[test]
+fn write_lines_gives_back_what_it_was_given_or_refuses() {
+    const PIECES: &[&str] =
+        &["'", "\"", ";", "\r", "\u{a0}", " ", "x", "1", "-", ".5", "null", "#", "!", "\t", ":", "|+", "\u{3000}"];
+    const TYPES: &[&str] = &["", "", "", "(string)", "(int)", "(float)", "(bool)", "[block]"];
+    let mut rng = Rng(0x5eed);
+    let (mut written, mut refused) = (0, 0);
+    for round in 0..60_000 {
+        let columns = 1 + rng.below(3);
+        let types: Vec<&str> = (0..columns).map(|_| *rng.pick(TYPES)).collect();
+        if types.iter().all(|t| *t == "[block]") {
+            continue;
+        }
+        let names = ["a", "b", "c"];
+        let list: Vec<String> = types.iter().zip(names).map(|(t, n)| format!("{}{}", n, t)).collect();
+        let doc = synxl::parse_lines(&format!("!synxl 1\n!fields {}\n", list.join("; "))).unwrap();
+        let records: Vec<synx_core::Value> = (0..1 + rng.below(2))
+            .map(|_| {
+                let mut record = synx_core::Map::default();
+                for name in &names[..columns] {
+                    let text: String = (0..rng.below(6)).map(|_| *rng.pick(PIECES)).collect();
+                    let text = if text.contains(" #") { text.replace('#', "") } else { text };
+                    record.insert(name.to_string(), synx_core::Value::String(text));
+                }
+                synx_core::Value::Object(record)
+            })
+            .collect();
+        match synxl::write_lines(doc.field_lists[0].fields(), &records) {
+            Ok(text) => {
+                written += 1;
+                let back = synxl::parse_lines(&text).unwrap();
+                assert_eq!(back.records, records, "round {}: {:?}", round, text);
+                assert!(back.diagnostics.is_empty(), "round {}: {:?} {:?}", round, text, back.diagnostics);
+            }
+            Err(_) => refused += 1,
+        }
+    }
+    assert!(written > 50_000 && refused > 0, "{} written, {} refused", written, refused);
 }

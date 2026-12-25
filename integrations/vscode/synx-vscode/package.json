@@ -1,8 +1,8 @@
 {
   "name": "synx-vscode",
-  "displayName": "SYNX \u2014 Active Data Format",
+  "displayName": "SYNX — Active Data Format",
   "description": "Syntax highlighting, IntelliSense, diagnostics, navigation, formatting, and tools for .synx files. By APERTURESyndicate.",
-  "version": "3.7.1",
+  "version": "3.8.2",
   "publisher": "APERTURESyndicate",
   "icon": "icon.png",
   "engines": {
@@ -27,8 +27,13 @@
     "languages": [
       {
         "id": "synx",
-        "aliases": ["SYNX", "synx"],
-        "extensions": [".synx"],
+        "aliases": [
+          "SYNX",
+          "synx"
+        ],
+        "extensions": [
+          ".synx"
+        ],
         "configuration": "./language-configuration.json",
         "icon": {
           "light": "./icons/synx-file.svg",
@@ -50,7 +55,7 @@
       },
       {
         "command": "synx.convertFromJson",
-        "title": "SYNX: Convert JSON \u2192 SYNX"
+        "title": "SYNX: Convert JSON → SYNX"
       },
       {
         "command": "synx.freeze",
@@ -104,16 +109,18 @@
     }
   },
   "scripts": {
-    "build": "tsc -p ./",
+    "build": "tsc -p ./ && tsc -p tsconfig.engine.json && node scripts/close-engine.js",
+    "vscode:prepublish": "npm run build",
     "watch": "tsc -watch -p ./",
     "package": "vsce package",
-    "publish": "vsce publish"
+    "publish": "vsce publish",
+    "test": "npm run build && node --test test/*.test.js"
   },
   "devDependencies": {
-    "@types/vscode": "^1.85.0",
     "@types/node": "^20.0.0",
-    "typescript": "^5.4.0",
-    "@vscode/vsce": "^2.0.0"
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^4.1.1",
+    "typescript": "^5.4.0"
   },
   "repository": {
     "type": "git",

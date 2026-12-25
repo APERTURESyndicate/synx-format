@@ -28,7 +28,8 @@ One-page map of the **synx-format** monorepo: locations, capabilities, quality g
 | **C# fuzz/corpus replay** | [`parsers/dotnet/tools/Synx.FuzzReplay/`](../parsers/dotnet/tools/Synx.FuzzReplay/) — targets **.NET 8+** (often **net10.0** in-csproj for dev machines without the .NET 8 runtime only) |
 | **Python fuzz/corpus replay** | [`crates/synx-core/fuzz/scripts/synx_fuzz_replay.py`](../crates/synx-core/fuzz/scripts/synx_fuzz_replay.py) — `synx_native` (`pip install -e bindings/python`) |
 | **TypeScript / npm** | [`packages/synx-js/`](../packages/synx-js/) |
-| **Bindings** | [`bindings/node`](../bindings/node), [`bindings/python`](../bindings/python), [`bindings/wasm`](../bindings/wasm), [`bindings/c-header`](../bindings/c-header), [`bindings/cpp`](../bindings/cpp), [`bindings/go`](../bindings/go), [`bindings/mojo`](../bindings/mojo) (Mojo → `synx_native`) |
+| **Bindings** | [`bindings/node`](../bindings/node), [`bindings/python`](../bindings/python), [`bindings/wasm`](../bindings/wasm), [`bindings/c-header`](../bindings/c-header), [`bindings/kotlin`](../bindings/kotlin), [`bindings/mojo`](../bindings/mojo) (Mojo → `synx_native`) |
+| **Native parsers** | [`parsers/`](../parsers/) — C++, Dart, .NET, Go, Java, Swift · [`integrations/godot/synx-gdscript`](../integrations/godot/synx-gdscript) |
 | **Conformance suite (SYNX)** | [`tests/conformance/`](../tests/conformance/) — `.synx` + `.expected.json` |
 | **Conformance suite (SYNXL)** | [`tests/conformance-synxl/`](../tests/conformance-synxl/) — `.synxl` + `.expected.json` / `.expected.error` / `.expected.diagnostics` |
 | **SYNXL implementations** | [`crates/synx-core/src/synxl.rs`](../crates/synx-core/src/synxl.rs) · [`crates/synx-cli/src/synxl.rs`](../crates/synx-cli/src/synxl.rs) · [`packages/synx-js/src/synxl.ts`](../packages/synx-js/src/synxl.ts) · [`bindings/python/src/synxl.rs`](../bindings/python/src/synxl.rs) |
@@ -45,15 +46,17 @@ One-page map of the **synx-format** monorepo: locations, capabilities, quality g
 
 | Implementation | Parse static | `!active` / engine | `.synxb` | SYNXL (`.synxl`) | Fuzz entry |
 |----------------|-------------|-------------------|---------|---|------------|
-| **Rust `synx-core`** | yes | yes | yes | yes | `cargo-fuzz` (`fuzz_parse`, `fuzz_compile`, `fuzz_format`) |
+| **Rust `synx-core`** | yes | yes | yes | yes | `cargo-fuzz` (`fuzz_parse`, `fuzz_compile`, `fuzz_format`, `fuzz_synxl`) |
 | **Rust CLI `synx`** | yes | yes | yes | yes (`synx synxl`) | — |
-| **C# `Synx.Core`** | yes | yes (`ParseActive`) | no (yet) | no | **`Synx.FuzzReplay`** (corpus replay; strict UTF-8 like Rust harness) |
-| **JS `@aperturesyndicate/synx-format`** | yes | yes | yes (via core where exposed) | yes | security tests in package |
+| **C# `Synx.Core`** | yes | yes (`ParseActive`) | yes | no | **`Synx.FuzzReplay`** (corpus replay; strict UTF-8 like Rust harness) |
+| **JS `@aperturesyndicate/synx-format`** | yes | yes | yes | yes | security tests in package |
 | **Python `synx-format`** | yes | yes | yes | yes | — |
-| **C++ `synx/synx.hpp`** (via `synx-c`) | yes | yes | yes | no | — |
-| **Go** `bindings/go` (cgo, `synx-c`) | yes | yes | yes | no | — |
+| **C++** `parsers/cpp` (native) | yes | yes | yes | no | — |
+| **Go** `parsers/go` (native) | yes | yes | yes | no | — |
+| **Dart** `parsers/dart` (native) | yes | yes | yes | no | — |
+| **Java** `parsers/java` (native) | yes | yes | yes | no | — |
 | **Mojo** `bindings/mojo` (CPython `synx_native`) | yes | yes | yes | no | — |
-| **Swift** `bindings/swift` (`synx-c`) | yes | yes | yes | no | — |
+| **Swift** `parsers/swift` (native) | yes | yes | yes | no | — |
 | **Kotlin/JVM** `bindings/kotlin` (JNA, `synx-c`) | yes | yes | yes | no | — |
 
 All rows read SYNX 3.7, `|+` included. SYNXL is a separate format and a separate surface — see [`spec/SYNXL-1-NORMATIVE.md`](spec/SYNXL-1-NORMATIVE.md).
@@ -73,7 +76,7 @@ synx synxl validate dataset.synxl --strict
 synx synxl convert dataset.synxl --to jsonl
 synx synxl split dataset.synxl -n 10000 --output-dir shards/
 
-# .NET — consume (when listed on nuget.org)
+# .NET — consume
 dotnet add package APERTURESyndicate.Synx
 # https://www.nuget.org/packages/APERTURESyndicate.Synx
 
@@ -108,7 +111,7 @@ dotnet run -c Release --project parsers/dotnet/tools/Synx.FuzzReplay -- path/to/
 
 | Stack | Fixture | See |
 |-------|---------|-----|
-| **Rust** | ~110-key config | [`benchmarks/README.md`](../benchmarks/README.md) — ~39 µs `parse` order of magnitude |
+| **Rust** | ~110-key config | [`benchmarks/README.md`](../benchmarks/README.md) — measured on 3.6; newer releases are faster, see [`CHANGELOG.md`](../CHANGELOG.md) |
 | **Node** | same | JSON vs SYNX vs YAML vs XML |
 | **Python** | same | `json` vs `synx_native` vs PyYAML |
 
@@ -121,10 +124,9 @@ Exact numbers drift by CPU; always **re-run locally** for procurement (`benchmar
 | Piece | Role |
 |-------|------|
 | [**synx-adapter**](../integrations/ai/synx-adapter/README.md) | Pack context as SYNX for prompts; XML wrapper; **anchor markers**; **Anthropic tool_result** helpers |
-| [**long-context guide**](guides/long-context-synx.md) | Lost-in-the-middle mitigations with SYNX |
-| [**claude.md**](claude.md) | Claude Desktop + MCP + grounding |
-| [**anthropic-system-prompt.txt**](anthropic-system-prompt.txt) | Optional strict system prompt for models |
-| [**anthropic-token-notes.md**](anthropic-token-notes.md) | Informal token / format samples |
+| [**claude.md**](anthropic/claude.md) | Claude Desktop + MCP + grounding |
+| [**anthropic-system-prompt.txt**](anthropic/anthropic-system-prompt.txt) | Optional strict system prompt for models |
+| [**anthropic-token-notes.md**](anthropic/anthropic-token-notes.md) | Informal token / format samples |
 | [**synx-mcp**](../integrations/mcp/synx-mcp/) | `validate` / `parse` / `format` (+ optional FS tools) |
 | [**synx-visualizer**](../integrations/artifacts/synx-visualizer/) | React snippet for Claude Artifacts |
 

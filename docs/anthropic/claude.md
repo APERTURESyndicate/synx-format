@@ -33,7 +33,7 @@ Optional: paste **[`anthropic-system-prompt.txt`](anthropic-system-prompt.txt)**
 
 Pin the model to the **normative spec** and **conformance** outputs:
 
-- Spec: `docs/spec/SPECIFICATION_EN.md`
+- Spec: `docs/spec/SYNX-3.6-NORMATIVE.md` and `docs/spec/SYNX-3.7-NORMATIVE.md`
 - Tests: `tests/conformance/`
 
 In project instructions or a **Skill**, state: “Before editing `.synx`, call `synx_validate_text` or read `synx://docs/overview`.”

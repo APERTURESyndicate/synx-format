@@ -34,8 +34,9 @@ func serialize(out *strings.Builder, v Value, depth int) {
 		out.WriteString(FormatPrimitive(v))
 		return
 	}
+	names := newKeyNames(obj.V)
 	for _, p := range sortedPairs(obj.V) {
-		writeSynxEntry(out, p.Key, p.Value, depth*2, depth)
+		writeSynxEntry(out, names.name(p.Key), p.Value, depth*2, depth)
 	}
 }
 
@@ -101,8 +102,9 @@ func writeSynxEntry(out *strings.Builder, key string, v Value, indent, depth int
 		pushIndent(out, indent)
 		out.WriteString(key)
 		out.WriteByte('\n')
+		names := newKeyNames(x.V)
 		for _, p := range sortedPairs(x.V) {
-			writeSynxEntry(out, p.Key, p.Value, indent+2, depth+1)
+			writeSynxEntry(out, names.name(p.Key), p.Value, indent+2, depth+1)
 		}
 		return
 	case ArrayValue:
@@ -149,7 +151,9 @@ func writeSynxItem(out *strings.Builder, item Value, indent, depth int) {
 		if text, ok := synxScalar(item); ok {
 			out.WriteString(text)
 		} else if s, ok := item.(StringValue); ok {
-			out.WriteString(s.V)
+			// safety: a list item is one line and has no block form. Written as
+			// it was, the rest of the text became lines of its own.
+			out.WriteString(strings.NewReplacer("\n", " ", "\r", " ").Replace(s.V))
 		}
 		out.WriteByte('\n')
 		return
@@ -178,8 +182,9 @@ func writeSynxItem(out *strings.Builder, item Value, indent, depth int) {
 		head = 0
 	}
 	pushIndent(out, indent)
+	names := newKeyNames(obj.V)
 	out.WriteString("- ")
-	out.WriteString(pairs[head].Key)
+	out.WriteString(names.name(pairs[head].Key))
 	if text, ok := synxScalar(pairs[head].Value); ok && text != "" {
 		out.WriteByte(' ')
 		out.WriteString(text)
@@ -189,7 +194,7 @@ func writeSynxItem(out *strings.Builder, item Value, indent, depth int) {
 		if i == head && !repeatHead {
 			continue
 		}
-		writeSynxEntry(out, p.Key, p.Value, indent+2, depth+1)
+		writeSynxEntry(out, names.name(p.Key), p.Value, indent+2, depth+1)
 	}
 }
 
@@ -201,13 +206,97 @@ func dashLineSafe(v Value) bool {
 	case ArrayValue:
 		return false
 	case StringValue:
-		if strings.IndexByte(x.V, '\n') >= 0 || x.V == "" {
+		// safety: on the `- ` line the key and its value are one text, so a
+		// value that begins with `#` or `//` is a comment there.
+		if strings.IndexByte(x.V, '\n') >= 0 || x.V == "" || x.V[0] == '#' || strings.HasPrefix(x.V, "//") {
 			return false
 		}
 		_, ok := synxScalar(v)
 		return ok
 	}
 	return true
+}
+
+// ─── key names ──────────────────────────────────────────────────────────────
+
+// keyReadsBack reports whether `key`, written at the start of a line, reads
+// back as that key and nothing else.
+func keyReadsBack(key string) bool {
+	if key == "" || strings.IndexByte("-#/[:(", key[0]) >= 0 || isReservedJSKey(key) {
+		return false
+	}
+	switch key {
+	case "!active", "!lock", "!tool", "!schema", "!llm", "!include", "!use":
+		return false
+	}
+	return trimWS(key) == key && strings.IndexFunc(key, endsKey) < 0
+}
+
+func endsKey(c rune) bool {
+	return unicode.IsControl(c) || c == ' ' || c == '[' || c == ':' || c == '('
+}
+
+// writableKey is `key` with every character that would end it or start
+// something else written as `_`.
+//
+// safety: SYNX has no quoting for keys. `port:env` gave the next reader a
+// marker, `!active` on a line of its own switched the document to active mode
+// and a line break began new lines.
+func writableKey(key string) string {
+	last := utf8.RuneCountInString(key) - 1
+	var sb strings.Builder
+	i := 0
+	for _, c := range key {
+		if endsKey(c) || ((i == 0 || i == last) && unicode.IsSpace(c)) || (i == 0 && strings.ContainsRune("-#/!", c)) {
+			c = '_'
+		}
+		sb.WriteRune(c)
+		i++
+	}
+	out := sb.String()
+	if out == "" {
+		out = "_"
+	}
+	// safety: the reader drops these keys and what hangs under them.
+	if isReservedJSKey(out) {
+		out += "_"
+	}
+	return out
+}
+
+// keyNames is the names the keys of one object are written under, when they
+// are not the keys themselves: two keys never share a name.
+type keyNames map[string]string
+
+func newKeyNames(o *Object) keyNames {
+	var renamed keyNames
+	var taken map[string]bool
+	next := map[string]int{}
+	for _, p := range o.pairs {
+		if keyReadsBack(p.Key) {
+			continue
+		}
+		if renamed == nil {
+			renamed, taken = keyNames{}, map[string]bool{}
+		}
+		base := writableKey(p.Key)
+		name := base
+		for o.Contains(name) || taken[name] {
+			n := max(next[base], 2)
+			name = base + "_" + strconv.Itoa(n)
+			next[base] = n + 1
+		}
+		taken[name] = true
+		renamed[p.Key] = name
+	}
+	return renamed
+}
+
+func (k keyNames) name(key string) string {
+	if n, ok := k[key]; ok {
+		return n
+	}
+	return key
 }
 
 // writeSynxMultiline writes `key |+` and an indented body.

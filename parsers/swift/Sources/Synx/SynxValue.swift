@@ -303,6 +303,27 @@ public struct SynxMeta: Equatable, Sendable {
 
     public func hasMarker(_ name: String) -> Bool { markers.contains { $0.utf8.elementsEqual(name.utf8) } }
 
+    /// Whether a marker of a chain is `:secret`.
+    /// safety: a chain runs to the first space, so in `key:secret[required] v`
+    /// the marker is `secret[required]`, unknown by name, and the value was
+    /// printed.
+    static func namesSecret(_ marker: String) -> Bool {
+        guard marker.utf8.starts(with: "secret".utf8) else { return false }
+        let rest = marker.utf8.dropFirst(6)
+        return rest.isEmpty || rest.first == 0x5B || rest.first == 0x28
+    }
+
+    /// Whether the key asks for its value to be hidden.
+    var isSecret: Bool { markers.contains(where: SynxMeta.namesSecret) }
+
+    /// `:secret` and nothing else, a misplaced `[…]` aside: the chain gives the
+    /// key no value of its own.
+    var isOnlySecret: Bool {
+        guard let first = markers.first, SynxMeta.namesSecret(first) else { return false }
+        // why: the segments after `secret[enum` are pieces of the brackets.
+        return markers.count == 1 || !first.utf8.elementsEqual("secret".utf8)
+    }
+
     public func markerIndex(_ name: String) -> Int? {
         for (i, m) in markers.enumerated() where m.utf8.elementsEqual(name.utf8) { return i }
         return nil

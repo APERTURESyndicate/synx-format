@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "synx-adapter"
 version = "0.1.0"
 description = "Pack agent/tool context as SYNX for LLM prompts — fewer tokens than JSON in many cases."
-readme = "../README.md"
+readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "APERTURESyndicate", email = "support@aperturesyndicate.com" }]
 requires-python = ">=3.9"

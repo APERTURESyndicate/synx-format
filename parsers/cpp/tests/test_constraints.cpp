@@ -226,3 +226,13 @@ SYNX_TEST(calc_reads_siblings_and_dotted_paths) {
     EXPECT_TRUE(dmg && dmg->is_int() && *dmg->as_int() == 20);
     EXPECT_TRUE(dot && dot->is_int() && *dot->as_int() == 11);
 }
+
+// What can only match the empty string is repeated at most once, as in the
+// `regex` crate: the copies cost nothing to count and nothing to refuse.
+SYNX_TEST(constraints_pattern_empty_repeat_is_one) {
+    ParseResult r = resolved("!active\na[pattern:a(?:){4000000000}b] zz\nc[pattern:^(?:^){4000000000}a] zz\n"
+                             "d[pattern:a(?:){4000000000}b] ab\n");
+    EXPECT_EQ(str_at(r.root, "a"), std::string("CONSTRAINT_ERR: 'a' does not match pattern /a(?:){4000000000}b/"));
+    EXPECT_EQ(str_at(r.root, "c"), std::string("CONSTRAINT_ERR: 'c' does not match pattern /^(?:^){4000000000}a/"));
+    EXPECT_EQ(str_at(r.root, "d"), std::string("ab"));
+}

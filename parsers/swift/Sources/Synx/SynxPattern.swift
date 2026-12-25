@@ -378,6 +378,15 @@ fileprivate indirect enum PatternNode {
     case flagsOnly
 
     var isFlagsOnly: Bool { if case .flagsOnly = self { return true }; return false }
+
+    var matchesOnlyEmpty: Bool {
+        switch self {
+        case .char: return false
+        case .concat(let items), .alt(let items): return items.allSatisfy { $0.matchesOnlyEmpty }
+        case .repeat(let inner, _, let max): return max == 0 || inner.matchesOnlyEmpty
+        case .empty, .assert, .flagsOnly: return true
+        }
+    }
 }
 
 private struct PatternFlags {
@@ -1002,7 +1011,14 @@ private struct PatternBuilder {
             }
             for j in jumps { out.prog[j].a = here }
             return true
-        case .repeat(let inner, let min, let max):
+        case .repeat(let inner, var min, var max):
+            // spec: what can only match the empty string is repeated at most
+            // once, as the crate rewrites it — `(?:){4000000000}` is one empty
+            // match, and `^(?:^){4000000000}a` compiles there and is checked.
+            if inner.matchesOnlyEmpty {
+                min = Swift.min(min, 1)
+                max = max == 0 ? 0 : 1
+            }
             for _ in 0..<min where !node(inner) { return false }
             if let max = max {
                 var exits: [Int] = []

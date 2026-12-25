@@ -24,7 +24,7 @@ fn tokenize(expr: &str) -> Result<Vec<Token>, String> {
         }
 
         // Number (including negative after operator/start/lparen)
-        if (ch >= b'0' && ch <= b'9')
+        if ch.is_ascii_digit()
             || (ch == b'.'
                 && i + 1 < len
                 && bytes[i + 1] >= b'0'

@@ -29,6 +29,8 @@ public struct SynxOptions: Sendable {
     public var includeDepth: Int
     /// What the top-level resolve shares with the resolves it starts.
     var state: ResolveState? = nil
+    /// The document is included under `:secret`.
+    var inSecret = false
 
     public init(env: [String: String]? = nil,
                 region: String? = nil,

@@ -200,6 +200,24 @@ class Synx {
   }
 
   /**
+   * Parse text that must never become active — a model's tool arguments, a
+   * request body. Nothing is resolved, whatever the text asks for: no variable
+   * of the environment is read and no file is touched. In an `!active`
+   * document the values are what stands after the markers (`q:env HOME` is the
+   * string `"HOME"`), as `Synx::parse` of synx-core returns them.
+   *
+   * @example
+   * ```ts
+   * Synx.parseStatic('!active\nkey:env API_KEY'); // { key: 'API_KEY' }
+   * ```
+   */
+  static parseStatic<T extends SynxObject = SynxObject>(text: string): T {
+    const { root, locked } = parseData(inputText(text, 'Synx.parseStatic'));
+    if (locked) markLocked(root);
+    return root as T;
+  }
+
+  /**
    * Load and parse a .synx file synchronously.
    *
    * @param filePath - Path to the .synx file.
@@ -492,6 +510,9 @@ class Synx {
         callback({}, e);
       }
     });
+    // safety: an `error` event nobody listens for ends the process, and Windows
+    // sends one when the directory of the watched file is removed.
+    watcher.on('error', (e: Error) => callback({}, e));
 
     return { close: () => watcher.close() };
   }
@@ -599,7 +620,7 @@ class Synx {
   // reachable at run time, so it stays where a caller may have found it.
   private static readonly SYNXB_MAGIC = new Uint8Array([0x53, 0x59, 0x4e, 0x58, 0x42]); // "SYNXB"
 
-  static isSynxb(data: Buffer | Uint8Array): boolean {
+  static isSynxb(data: Uint8Array): boolean {
     return data instanceof Uint8Array && data.length >= 6
       && data[0] === 0x53 && data[1] === 0x59 && data[2] === 0x4e && data[3] === 0x58 && data[4] === 0x42; // SYNXB
   }
@@ -654,7 +675,7 @@ class Synx {
    * console.log(text);
    * ```
    */
-  static decompile(data: Buffer | Uint8Array): string {
+  static decompile(data: Uint8Array): string {
     const doc = binary().decodeSynxb(data);
     const root = doc.root;
     const isObject = root !== null && typeof root === 'object' && !Array.isArray(root) && !(root instanceof SynxSecret);
@@ -664,6 +685,11 @@ class Synx {
     // file flagged static; a list or a scalar came back as another document
     // (B-086). As in synx-core, such a root has no text form.
     if (!isObject) throw new SynxError('the root of this .synxb file is not an object; it has no text form');
+    // safety: the declarations are strings of the file's author too: a marker
+    // `z 1\n!active\nleak:env PW` made an active document of a static file.
+    if (doc.hasMeta && binary().declarationBreaksLine(root as SynxObject)) {
+      throw new SynxError('a declaration of this .synxb file has no text form');
+    }
     // Directives in the order synx-core writes them.
     let out = '';
     if (doc.tool) out += '!tool\n';
@@ -672,6 +698,16 @@ class Synx {
     if (doc.mode === 'active' && !doc.resolved) out += '!active\n';
     if (doc.locked) out += '!lock\n';
     for (const inc of doc.includes) out += `!include ${inc.path} ${inc.alias}\n`;
+    // safety: a path and an alias are strings of the file's author. A newline
+    // in one started a line of its own — `!active`, a key with a marker — in
+    // the text of a file flagged static. synx-core refuses such a file too.
+    if (doc.includes.length > 0) {
+      const read = parseData(out).includes ?? [];
+      if (read.length !== doc.includes.length
+        || read.some((inc, i) => inc.path !== doc.includes[i].path || inc.alias !== doc.includes[i].alias)) {
+        throw new SynxError('an !include line of this .synxb file has no text form');
+      }
+    }
     if (out !== '') out += '\n';
     // An unresolved active document goes through the declared writer even
     // without declarations, as in synx-core: the plain one writes an empty
@@ -793,9 +829,7 @@ class Synx {
     filePath: string,
     options: SynxlOptions = {},
   ): AsyncGenerator<SynxlRecord, void, undefined> {
-    // Bytes, not text: the reader decodes them itself and refuses what is not UTF-8.
-    const stream = fs.createReadStream(path.resolve(filePath));
-    return synxl().streamSynxlAsync(stream as AsyncIterable<Uint8Array>, options);
+    return synxl().streamSynxlAsync(fileChunks(path.resolve(filePath)), options);
   }
 
   /** Canonical JSON array projection of a SYNXL document (§12.1). */
@@ -833,6 +867,18 @@ class Synx {
   ): Promise<void> {
     await fs.promises.writeFile(path.resolve(filePath), synxl().writeSynxl(input, options), 'utf-8');
   }
+}
+
+/**
+ * The bytes of a file — not text: the record reader decodes them itself and
+ * refuses what is not UTF-8.
+ *
+ * safety: opened by the first read. A stream opened by the call itself held a
+ * descriptor until someone iterated, and a file that could not be opened ended
+ * the process of a caller who had not yet.
+ */
+async function* fileChunks(absPath: string): AsyncGenerator<Uint8Array, void, undefined> {
+  yield* fs.createReadStream(absPath) as AsyncIterable<Uint8Array>;
 }
 
 /** JSON Schema's name for a SYNX type; one it does not know is kept as written.
